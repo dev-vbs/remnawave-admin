@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, memo } from 'react'
+import { useState, useCallback, useEffect, useRef, memo, lazy, Suspense } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
@@ -18,6 +18,7 @@ import {
   Filter,
   Globe,
   Clock,
+  History,
   User,
   TrendingUp,
   ChevronDown,
@@ -38,13 +39,16 @@ import {
   ArrowUpRight,
   Monitor,
   Laptop,
+  Download,
   Terminal,
   MonitorSmartphone,
   type LucideIcon,
 } from '@/components/brand/icons'
 import client from '../api/client'
 import { UserTimelineDialog } from '@/components/violations/UserTimelineDialog'
+import { ViolationAddressesCard, ViolationEvidenceCard } from '@/components/violations/ViolationEvidence'
 import { DetectorTuningTab } from '@/components/violations/DetectorTuningTab'
+import { AsnDirectory } from '@/components/violations/AsnDirectory'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -57,7 +61,6 @@ import { cn } from '@/lib/utils'
 import { ExportDropdown } from '@/components/ExportDropdown'
 import { SavedFiltersDropdown } from '@/components/SavedFiltersDropdown'
 import { exportJSON } from '@/lib/export'
-import Reports from './Reports'
 import { SharedHwidsCard } from '@/components/SharedHwidsCard'
 import type {
   Violation,
@@ -67,6 +70,11 @@ import type {
   TopViolator,
   IPInfo,
 } from '@/types/violations'
+
+// Редакторы шаблонов тянут CodeMirror — грузим их, только когда открыли вкладку
+const NoticeTemplatesTab = lazy(() =>
+  import('@/components/violations/NoticeTemplatesTab').then((m) => ({ default: m.NoticeTemplatesTab })),
+)
 
 const ANALYZER_KEYS = ['temporal', 'geo', 'asn', 'profile', 'device', 'hwid', 'traffic_rate', 'torrent'] as const
 
@@ -320,13 +328,36 @@ const ScoreCircle = memo(function ScoreCircle({ score, size = 'md' }: { score: n
   )
 })
 
+// ── Warning result ───────────────────────────────────────────────
+
+/** Ответ POST /violations/{id}/notify: 200 приходит и когда ничего не ушло — причина в reason. */
+export interface NoticeResult {
+  sent: boolean
+  reason?: string | null
+}
+
+const NOTICE_REASONS = new Set([
+  'no_violation', 'no_recipient', 'already_notified', 'no_template', 'no_channel',
+  'bedolaga_not_configured', 'user_not_found', 'delivery_failed', 'mail_failed', 'email_not_verified',
+  'not_delivered',
+])
+
+/** Что сказать оператору после попытки предупредить: успех или понятная причина отказа. */
+export function noticeFeedback(result: NoticeResult | undefined): { ok: boolean; key: string } {
+  if (result?.sent) return { ok: true, key: 'violations.toast.warned' }
+  const reason = result?.reason && NOTICE_REASONS.has(result.reason) ? result.reason : 'unknown'
+  return { ok: false, key: `violations.warnReasons.${reason}` }
+}
+
 // ── Violation card ───────────────────────────────────────────────
 
-const ViolationCard = memo(function ViolationCard({
+export const ViolationCard = memo(function ViolationCard({
   violation,
   canResolve,
   isResolving,
+  isWarning,
   onBlock,
+  onWarn,
   onDismiss,
   onAnnul,
   onWhitelist,
@@ -336,7 +367,9 @@ const ViolationCard = memo(function ViolationCard({
   violation: Violation
   canResolve: boolean
   isResolving?: boolean
+  isWarning?: boolean
   onBlock: () => void
+  onWarn: () => void
   onDismiss: () => void
   onAnnul: () => void
   onWhitelist: () => void
@@ -388,6 +421,23 @@ const ViolationCard = memo(function ViolationCard({
               </button>
               <SeverityBadge severity={violation.severity} />
               <ActionBadge action={violation.action_taken} />
+              {violation.recap && violation.recap.total > 1 && (
+                <Badge
+                  variant="outline"
+                  className="gap-1 border-amber-500/40 text-amber-300"
+                  title={t('violations.recap.hint', {
+                    total: violation.recap.total,
+                    days: violation.recap.days,
+                    annulled: violation.recap.annulled,
+                  })}
+                >
+                  <History className="w-3 h-3" />
+                  ×{violation.recap.total}
+                  {violation.recap.annulled > 0 && (
+                    <span className="text-dark-300">/{violation.recap.annulled}</span>
+                  )}
+                </Badge>
+              )}
               {violation.notified && (
                 <span className="text-xs text-dark-200" title={t('violations.notified')}>
                   <MessageCircle className="w-3.5 h-3.5 inline" />
@@ -440,6 +490,15 @@ const ViolationCard = memo(function ViolationCard({
         {/* Actions for pending violations */}
         {canResolve && isPending && (
           <div className="mt-4 pt-3 border-t border-[var(--glass-border)] flex flex-wrap gap-2">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="secondary" size="sm" onClick={onWarn} disabled={isResolving || isWarning || Boolean(violation.client_notified_at)} aria-label={t('violations.actions.warn')} className="gap-1">
+                  <MessageCircle className="w-4 h-4" />
+                  {violation.client_notified_at ? t('violations.actions.warned') : t('violations.actions.warn')}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom"><p className="max-w-xs">{t('violations.actions.warnTooltip')}</p></TooltipContent>
+            </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button variant="destructive" size="sm" onClick={onBlock} disabled={isResolving} aria-label={t('violations.actions.block')} className="gap-1">
@@ -539,8 +598,10 @@ function getPlatformInfo(platform: string | null, unknownLabel: string): { Icon:
 function ViolationDetailPanel({
   violationId,
   canResolve,
+  isWarning,
   onClose,
   onBlock,
+  onWarn,
   onDismiss,
   onAnnul,
   onAnnulAll,
@@ -550,8 +611,10 @@ function ViolationDetailPanel({
 }: {
   violationId: number
   canResolve: boolean
+  isWarning?: boolean
   onClose: () => void
   onBlock: (id: number) => void
+  onWarn: (id: number) => void
   onDismiss: (id: number) => void
   onAnnul: (id: number) => void
   onAnnulAll: (userUuid: string) => void
@@ -698,44 +761,60 @@ function ViolationDetailPanel({
           <h3 className="text-sm font-medium text-dark-200 uppercase tracking-wider mb-4">
             {t('violations.detail.scoreBreakdown')}
           </h3>
-          <div className="space-y-3">
-            <ScoreBar
-              label={t('violations.detail.temporal')}
-              score={detail.temporal_score}
-              weight={0.20}
-              icon={<Clock className="w-4 h-4" />}
-            />
-            <ScoreBar
-              label={t('violations.detail.geo')}
-              score={detail.geo_score}
-              weight={0.20}
-              icon={<Globe className="w-4 h-4" />}
-            />
-            <ScoreBar
-              label={t('violations.detail.provider')}
-              score={detail.asn_score}
-              weight={0.10}
-              icon={<Server className="w-4 h-4" />}
-            />
-            <ScoreBar
-              label={t('violations.detail.profileScore')}
-              score={detail.profile_score}
-              weight={0.15}
-              icon={<Fingerprint className="w-4 h-4" />}
-            />
-            <ScoreBar
-              label={t('violations.detail.device')}
-              score={detail.device_score}
-              weight={0.10}
-              icon={<Smartphone className="w-4 h-4" />}
-            />
-            <ScoreBar
-              label={t('violations.detail.hwid')}
-              score={detail.hwid_score}
-              weight={0.25}
-              icon={<Users className="w-4 h-4" />}
-            />
-          </div>
+          {/* Торрент и расход трафика заводят нарушение мимо анализаторов
+              подключений: шесть нулей под итоговой сотней только путают,
+              поэтому показываем источник скора. */}
+          {detail.score_source ? (
+            <div className="space-y-3">
+              {detail.score_source === 'torrent' && (
+                <ScoreBar
+                  label={t('violations.detail.torrent')}
+                  score={detail.score}
+                  icon={<Download className="w-4 h-4" />}
+                />
+              )}
+              <p className="text-xs text-dark-300">{t('violations.detail.scoreOutsideAnalyzers')}</p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <ScoreBar
+                label={t('violations.detail.temporal')}
+                score={detail.temporal_score}
+                weight={0.20}
+                icon={<Clock className="w-4 h-4" />}
+              />
+              <ScoreBar
+                label={t('violations.detail.geo')}
+                score={detail.geo_score}
+                weight={0.20}
+                icon={<Globe className="w-4 h-4" />}
+              />
+              <ScoreBar
+                label={t('violations.detail.provider')}
+                score={detail.asn_score}
+                weight={0.10}
+                icon={<Server className="w-4 h-4" />}
+              />
+              <ScoreBar
+                label={t('violations.detail.profileScore')}
+                score={detail.profile_score}
+                weight={0.15}
+                icon={<Fingerprint className="w-4 h-4" />}
+              />
+              <ScoreBar
+                label={t('violations.detail.device')}
+                score={detail.device_score}
+                weight={0.10}
+                icon={<Smartphone className="w-4 h-4" />}
+              />
+              <ScoreBar
+                label={t('violations.detail.hwid')}
+                score={detail.hwid_score}
+                weight={0.25}
+                icon={<Users className="w-4 h-4" />}
+              />
+            </div>
+          )}
           <div className="mt-4 pt-3 border-t border-[var(--glass-border)] flex items-center justify-between">
             <span className="text-sm text-dark-200">{t('violations.detail.finalScore')}</span>
             <span className={`text-lg font-bold ${getScoreColor(detail.score)}`}>
@@ -777,6 +856,44 @@ function ViolationDetailPanel({
           </Card>
         )
       })()}
+
+      {/* История нарушений: разговор с человеком идёт по датам, а не по памяти */}
+      {Array.isArray(detail.history) && detail.history.length > 1 && (
+        <Card className="animate-fade-in-up">
+          <CardContent className="p-4">
+            <h3 className="text-sm font-medium text-dark-200 uppercase tracking-wider mb-3">
+              {t('violations.history.title', { days: detail.recap?.days ?? 30 })}
+              {detail.recap && (
+                <span className="ml-2 normal-case text-dark-300">
+                  {t('violations.history.summary', {
+                    total: detail.recap.total,
+                    annulled: detail.recap.annulled,
+                  })}
+                </span>
+              )}
+            </h3>
+            <ul className="space-y-2">
+              {detail.history.map((h) => (
+                <li key={h.id} className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className="tabular-nums text-dark-200">{formatDate(h.detected_at)}</span>
+                  <Badge variant="secondary">{Math.round(h.score)}</Badge>
+                  {h.action_taken === 'annulled' && (
+                    <Badge variant="outline" className="border-dark-400 text-dark-300">
+                      {t('violations.history.annulled')}
+                    </Badge>
+                  )}
+                  {h.reason && (
+                    <span className="text-dark-300 truncate max-w-full">{h.reason}</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Какие подключения дали нарушение — улики анализаторов */}
+      <ViolationEvidenceCard rawData={detail.raw_data} />
 
       {/* Geo & Network info */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -863,6 +980,9 @@ function ViolationDetailPanel({
         </Card>
       )}
 
+      {/* Адреса вокруг нарушения: строка на адрес вместо ленты */}
+      <ViolationAddressesCard violationId={violationId} />
+
       {/* HWID Devices */}
       {Array.isArray(hwidDevices) && hwidDevices.length > 0 && (
         <Card className="animate-fade-in-up" style={{ animationDelay: '0.32s' }}>
@@ -924,6 +1044,13 @@ function ViolationDetailPanel({
                         <div className="flex justify-between">
                           <span className="text-dark-300">{t('violations.detail.addedAt')}</span>
                           <span className="text-dark-100">{formatDate(device.created_at)}</span>
+                        </div>
+                      )}
+                      {/* Дата добавления многомесячной давности о событии не говорит — нужен последний синк */}
+                      {device.updated_at && device.updated_at !== device.created_at && (
+                        <div className="flex justify-between">
+                          <span className="text-dark-300">{t('violations.detail.updatedAt')}</span>
+                          <span className="text-dark-100">{formatDate(device.updated_at)}</span>
                         </div>
                       )}
                     </div>
@@ -1018,6 +1145,15 @@ function ViolationDetailPanel({
               {t('violations.actions.resolve')}
             </h3>
             <div className="flex flex-wrap gap-3">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button variant="secondary" onClick={() => onWarn(detail.id)} disabled={isWarning || Boolean(detail.client_notified_at)} className="gap-2">
+                    <MessageCircle className="w-4 h-4" />
+                    {detail.client_notified_at ? t('violations.actions.warned') : t('violations.actions.warn')}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom"><p className="max-w-xs">{t('violations.actions.warnTooltip')}</p></TooltipContent>
+              </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button variant="destructive" onClick={() => onBlock(detail.id)} className="gap-2">
@@ -1577,7 +1713,7 @@ function ViolationSkeleton() {
 
 // ── Main page component ──────────────────────────────────────────
 
-type Tab = 'all' | 'pending' | 'top' | 'hwids' | 'reports' | 'tuning'
+type Tab = 'all' | 'pending' | 'top' | 'hwids' | 'asn' | 'tuning' | 'notices'
 
 export default function Violations() {
   const { t } = useTranslation()
@@ -1592,9 +1728,14 @@ export default function Violations() {
   const getP = (k: string, d: string) => searchParams.get(k) ?? d
   const getN = (k: string, d: number) => { const v = searchParams.get(k); return v !== null ? (Number(v) || d) : d }
 
-  const validTabs: Tab[] = ['all', 'pending', 'top', 'hwids', 'reports', 'tuning']
+  const validTabs: Tab[] = ['all', 'pending', 'top', 'hwids', 'asn', 'tuning', 'notices']
   const rawTab = getP('tab', 'all') as Tab
   const tab = validTabs.includes(rawTab) ? rawTab : 'all'
+
+  // Вкладка «Отчёты» ушла на свою страницу — старые ссылки ведём туда
+  useEffect(() => {
+    if (searchParams.get('tab') === 'reports') navigate('/reports', { replace: true })
+  }, [searchParams, navigate])
   const page = getN('page', 1)
   const perPage = getN('perPage', 20)
   const severity = getP('severity', '')
@@ -1610,7 +1751,9 @@ export default function Violations() {
   const usernameFilter = getP('username', '')
   const dateFrom = getP('dateFrom', '')
   const dateTo = getP('dateTo', '')
-  const includeAnnulled = getP('annulled', '') === '1'
+  // «Все» — значит все: разбирают нарушения в основном аннулированием, и без
+  // них вкладка ничем не отличалась от «Ожидают». Скрыть — annulled=0.
+  const includeAnnulled = getP('annulled', '1') !== '0'
   const selectedViolationId = getN('vid', 0) || null
 
   // Batch param update helper — atomic, no race conditions
@@ -1642,7 +1785,7 @@ export default function Violations() {
   const setUsernameFilter = useCallback((v: string) => setParams({ username: v || null, page: null }), [setParams])
   const setDateFrom = useCallback((v: string) => setParams({ dateFrom: v || null, page: null }), [setParams])
   const setDateTo = useCallback((v: string) => setParams({ dateTo: v || null, page: null }), [setParams])
-  const setIncludeAnnulled = useCallback((v: boolean) => setParams({ annulled: v ? '1' : null, page: null }), [setParams])
+  const setIncludeAnnulled = useCallback((v: boolean) => setParams({ annulled: v ? null : '0', page: null }), [setParams])
   const setSelectedViolationId = useCallback((v: number | null) => setParams({ vid: v ? String(v) : null }), [setParams])
 
   // Auto-select first violation when coming from Top Violators
@@ -1766,6 +1909,21 @@ export default function Violations() {
   const pages = data?.pages ?? 1
 
   const { mutate: resolveMutate, isPending: isResolvePending } = resolveViolation
+
+  const notifyViolation = useMutation({
+    // Тело обязательно: эндпоинт ждёт NoticeSendRequest, без тела FastAPI отвечает 422
+    mutationFn: (id: number) => client.post<NoticeResult>(`/violations/${id}/notify`, {}).then((r) => r.data),
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({ queryKey: ['violations'] })
+      queryClient.invalidateQueries({ queryKey: ['violationDetail'] })
+      const feedback = noticeFeedback(result)
+      if (feedback.ok) toast.success(t(feedback.key))
+      else toast.error(t(feedback.key))
+    },
+    onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      toast.error(err.response?.data?.detail || err.message || t('common.error'))
+    },
+  })
 
   // Comment dialog state
   const [commentDialog, setCommentDialog] = useState<{
@@ -1891,8 +2049,10 @@ export default function Violations() {
         <ViolationDetailPanel
           violationId={selectedViolationId}
           canResolve={canResolve}
+          isWarning={notifyViolation.isPending}
           onClose={() => setSelectedViolationId(null)}
           onBlock={handleBlock}
+          onWarn={(id) => notifyViolation.mutate(id)}
           onDismiss={handleDismiss}
           onAnnul={handleAnnul}
           onAnnulAll={handleAnnulAll}
@@ -2191,38 +2351,42 @@ export default function Violations() {
       )}
 
       {/* Tabs */}
-      <div className="flex gap-1 bg-[var(--glass-bg)] rounded-lg p-1 animate-fade-in-up" style={{ animationDelay: '0.05s' }}>
+      {/* На телефоне вкладки переносятся: семь в одну строку не влезают */}
+      <div className="flex flex-wrap gap-1 bg-[var(--glass-bg)] rounded-lg p-1 animate-fade-in-up" style={{ animationDelay: '0.05s' }}>
+        {/* Счётчика у «Все» нет: статистика аннулированные не считает, а список их показывает */}
         {([
-          { key: 'all' as Tab, label: t('violations.tabs.all'), count: stats?.total },
-          { key: 'pending' as Tab, label: t('violations.tabs.pending'), count: undefined },
-          { key: 'top' as Tab, label: t('violations.tabs.topViolators'), count: undefined },
-          { key: 'hwids' as Tab, label: t('violations.tabs.hwids'), count: undefined },
-          { key: 'reports' as Tab, label: t('violations.tabs.reports'), count: undefined },
-          { key: 'tuning' as Tab, label: t('violations.tabs.tuning'), count: undefined },
+          { key: 'all' as Tab, label: t('violations.tabs.all') },
+          { key: 'pending' as Tab, label: t('violations.tabs.pending') },
+          { key: 'top' as Tab, label: t('violations.tabs.topViolators') },
+          { key: 'hwids' as Tab, label: t('violations.tabs.hwids') },
+          { key: 'asn' as Tab, label: t('violations.tabs.asn') },
+          { key: 'tuning' as Tab, label: t('violations.tabs.tuning') },
+          { key: 'notices' as Tab, label: t('violations.tabs.notices') },
         ]).map((tabItem) => (
           <button
             key={tabItem.key}
             onClick={() => handleTabChange(tabItem.key)}
             className={cn(
-              'flex-1 sm:flex-none px-3 sm:px-4 py-2 text-xs sm:text-sm rounded-md font-medium transition-all',
+              'flex-auto sm:flex-none whitespace-nowrap px-3 sm:px-4 py-2 text-xs sm:text-sm rounded-md font-medium transition-all',
               tab === tabItem.key
                 ? 'bg-primary-600/20 text-primary-400 border border-primary-500/30'
                 : 'text-dark-200 hover:text-white hover:bg-[var(--glass-bg)]'
             )}
           >
             {tabItem.label}
-            {tabItem.count !== undefined && tabItem.count > 0 && (
-              <span className="ml-1.5 text-xs opacity-70">({tabItem.count})</span>
-            )}
           </button>
         ))}
       </div>
 
       {/* Content based on tab */}
-      {tab === 'tuning' ? (
+      {tab === 'notices' ? (
+        <Suspense fallback={<Skeleton className="h-28 w-full" />}>
+          <NoticeTemplatesTab />
+        </Suspense>
+      ) : tab === 'tuning' ? (
         <DetectorTuningTab />
-      ) : tab === 'reports' ? (
-        <Reports embedded />
+      ) : tab === 'asn' ? (
+        <AsnDirectory />
       ) : tab === 'hwids' ? (
         <SharedHwidsCard />
       ) : tab === 'top' ? (
@@ -2281,7 +2445,9 @@ export default function Violations() {
                     violation={violation}
                     canResolve={canResolve}
                     isResolving={isResolvePending}
+                    isWarning={notifyViolation.isPending && notifyViolation.variables === violation.id}
                     onBlock={() => handleBlock(violation.id)}
+                    onWarn={() => notifyViolation.mutate(violation.id)}
                     onDismiss={() => handleDismiss(violation.id)}
                     onAnnul={() => handleAnnul(violation.id)}
                     onWhitelist={() => handleWhitelist(violation.user_uuid)}

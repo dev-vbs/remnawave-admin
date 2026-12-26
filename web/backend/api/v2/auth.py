@@ -25,6 +25,7 @@ from web.backend.core.notification_service import (
 from web.backend.core.rate_limit import limiter
 from web.backend.core.security import (
     verify_telegram_auth,
+    verify_telegram_webapp_init_data,
     verify_admin_password_async,
     create_access_token,
     create_refresh_token,
@@ -49,6 +50,7 @@ from web.backend.core.totp import (
 )
 from web.backend.schemas.auth import (
     TelegramAuthData,
+    TelegramWebAppAuthData,
     LoginRequest,
     RegisterRequest,
     SetupStatusResponse,
@@ -73,8 +75,11 @@ router = APIRouter()
 @router.get("/methods")
 async def get_auth_methods():
     """Public endpoint — returns enabled auth methods for login page."""
+    telegram_enabled = config_service.get("auth_telegram_enabled", True)
     return {
-        "telegram": config_service.get("auth_telegram_enabled", True),
+        "telegram": telegram_enabled,
+        "telegram_webapp": telegram_enabled and config_service.get(
+            "auth_telegram_webapp_enabled", True),
         "password": config_service.get("auth_password_enabled", True),
         "totp_required": config_service.get("auth_totp_required", False),
     }
@@ -149,7 +154,7 @@ async def register_admin(request: Request, response: Response, data: RegisterReq
 
     is_strong, strength_error = validate_password_strength(data.password)
     if not is_strong:
-        raise api_error(400, E.INVALID_PASSWORD, strength_error)
+        raise api_error(400, E.WEAK_PASSWORD, strength_error)
 
     # Validate username
     if len(data.username.strip()) < 3:
@@ -198,7 +203,6 @@ async def telegram_login(request: Request, response: Response, data: TelegramAut
 
     Verifies the data signature and creates JWT tokens (or temp 2FA token).
     """
-    settings = get_web_settings()
     client_ip = get_client_ip(request)
 
     # Check if Telegram auth is enabled
@@ -222,52 +226,97 @@ async def telegram_login(request: Request, response: Response, data: TelegramAut
     is_valid, error_message = verify_telegram_auth(auth_dict)
     if not is_valid:
         logger.warning("Auth verification failed for user id=%d: %s", data.id, error_message)
-        locked = login_guard.record_failure(client_ip)
-        log_auth_failure(client_ip, f"tg:{data.id}", "telegram", error_message)
-        if config_service.get("auth_notify_on_failure", True):
-            await notify_login_failed(
-                ip=client_ip,
-                username=f"tg:{data.id}",
-                auth_method="telegram",
-                reason=error_message,
-            )
-        if locked:
-            if config_service.get("auth_notify_on_block", True):
-                await notify_ip_blocked(
-                    client_ip,
-                    config_service.get("auth_lockout_minutes", 15) * 60,
-                    config_service.get("auth_max_attempts", 5),
-                )
+        await _record_telegram_failure(client_ip, f"tg:{data.id}", error_message)
         raise api_error(401, E.INVALID_TOKEN, f"Invalid Telegram auth data: {error_message}")
 
+    return await _finish_telegram_login(
+        request, response, data.id, data.username or data.first_name, client_ip)
+
+
+@router.post("/telegram/webapp", response_model=LoginResponse)
+@limiter.limit("10/minute")
+async def telegram_webapp_login(request: Request, response: Response, data: TelegramWebAppAuthData):
+    """
+    Authenticate via Telegram Mini App (Web App) initData.
+
+    Тот же способ входа, что и Login Widget — отличается только источником
+    подписанных данных, поэтому auth_method в токене остаётся "telegram"
+    (политики allowed_auth_methods, уведомления и список сессий не меняются).
+    """
+    client_ip = get_client_ip(request)
+
+    if not config_service.get("auth_telegram_enabled", True):
+        raise api_error(403, E.FORBIDDEN, "Telegram authentication is disabled")
+    if not config_service.get("auth_telegram_webapp_enabled", True):
+        raise api_error(403, E.FORBIDDEN, "Telegram Mini App authentication is disabled")
+
+    if login_guard.is_locked(client_ip):
+        remaining = login_guard.remaining_seconds(client_ip)
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed attempts. Try again in {remaining}s",
+        )
+
+    # initData целиком не логируем — это подписанный секрет на время сессии
+    is_valid, error_message, tg_user = verify_telegram_webapp_init_data(data.init_data)
+    if not is_valid:
+        logger.warning("Mini App auth verification failed from %s: %s", client_ip, error_message)
+        await _record_telegram_failure(client_ip, "tg:webapp", error_message)
+        raise api_error(401, E.INVALID_TOKEN, f"Invalid Telegram init data: {error_message}")
+
+    tg_id = int(tg_user["id"])
+    display_name = tg_user.get("username") or tg_user.get("first_name") or str(tg_id)
+    logger.info("Mini App login attempt from Telegram user (id=%d) from %s", tg_id, client_ip)
+
+    return await _finish_telegram_login(request, response, tg_id, display_name, client_ip)
+
+
+async def _record_telegram_failure(client_ip: str, username_label: str, reason: str) -> None:
+    """Неудачная попытка Telegram-входа: guard, fail2ban, уведомления."""
+    locked = login_guard.record_failure(client_ip)
+    log_auth_failure(client_ip, username_label, "telegram", reason)
+    if config_service.get("auth_notify_on_failure", True):
+        await notify_login_failed(
+            ip=client_ip,
+            username=username_label,
+            auth_method="telegram",
+            reason=reason,
+        )
+    if locked and config_service.get("auth_notify_on_block", True):
+        await notify_ip_blocked(
+            client_ip,
+            config_service.get("auth_lockout_minutes", 15) * 60,
+            config_service.get("auth_max_attempts", 5),
+        )
+
+
+async def _finish_telegram_login(
+    request: Request,
+    response: Response,
+    tg_id: int,
+    username: str,
+    client_ip: str,
+) -> LoginResponse:
+    """Общий хвост Telegram-входа для Login Widget и Mini App.
+
+    Подпись к этому моменту уже проверена вызывающей стороной; здесь —
+    список админов, политика метода, 2FA и выдача токенов.
+    """
+    settings = get_web_settings()
+
     # Check if user is in admins list
-    if data.id not in settings.admins:
-        logger.warning(f"User {data.id} is not in admins list: {settings.admins}")
-        locked = login_guard.record_failure(client_ip)
-        log_auth_failure(client_ip, f"tg:{data.id}", "telegram", "Not in admins list")
-        if config_service.get("auth_notify_on_failure", True):
-            await notify_login_failed(
-                ip=client_ip,
-                username=f"tg:{data.id} ({data.username or data.first_name})",
-                auth_method="telegram",
-                reason="Not in admins list",
-            )
-        if locked:
-            if config_service.get("auth_notify_on_block", True):
-                await notify_ip_blocked(
-                    client_ip,
-                    config_service.get("auth_lockout_minutes", 15) * 60,
-                    config_service.get("auth_max_attempts", 5),
-                )
+    if tg_id not in settings.admins:
+        logger.warning(f"User {tg_id} is not in admins list: {settings.admins}")
+        await _record_telegram_failure(
+            client_ip, f"tg:{tg_id} ({username})", "Not in admins list")
         raise api_error(403, E.NOT_AN_ADMIN)
 
     # Success — credentials valid
     login_guard.record_success(client_ip)
 
-    username = data.username or data.first_name
-    subject = str(data.id)
+    subject = str(tg_id)
 
-    logger.info("Login successful for user id=%d from %s", data.id, client_ip)
+    logger.info("Login successful for user id=%d from %s", tg_id, client_ip)
 
     # Check 2FA requirement (global toggle)
     totp_required = config_service.get("auth_totp_required", False)
@@ -757,6 +806,13 @@ async def get_current_user(admin: AdminUser = Depends(get_current_admin)):
         for r, a in sorted(admin.permissions)
     ]
 
+    from web.backend.api.deps import user_scope_restricted
+    try:
+        scope_restricted = await user_scope_restricted(admin)
+    except Exception as e:
+        logger.debug("Non-critical: %s", e)
+        scope_restricted = False
+
     return AdminInfo(
         telegram_id=admin.telegram_id,
         username=admin.username,
@@ -774,6 +830,7 @@ async def get_current_user(admin: AdminUser = Depends(get_current_admin)):
         hosts_created=hosts_created,
         unlimited_traffic_policy=unlimited_traffic_policy,
         unrestricted_user_access=unrestricted_user_access,
+        user_scope_restricted=scope_restricted,
         auth_method=admin.auth_method,
         password_is_generated=password_is_generated,
         totp_enabled=totp_enabled,
@@ -806,7 +863,7 @@ async def change_password(
     # Validate new password strength
     is_strong, strength_error = validate_password_strength(data.new_password)
     if not is_strong:
-        raise api_error(400, E.INVALID_PASSWORD, strength_error)
+        raise api_error(400, E.WEAK_PASSWORD, strength_error)
 
     # Look up admin in admin_accounts
     account = None
@@ -959,7 +1016,7 @@ async def reset_password(request: Request, data: ResetPasswordRequest):
     from web.backend.core.admin_credentials import validate_password_strength, hash_password
     is_strong, strength_error = validate_password_strength(data.new_password)
     if not is_strong:
-        raise api_error(400, E.INVALID_PASSWORD, strength_error)
+        raise api_error(400, E.WEAK_PASSWORD, strength_error)
 
     # Find admin account
     from web.backend.core.rbac import get_admin_account_by_id, update_admin_account
@@ -1023,7 +1080,7 @@ async def wa_register_begin(request: Request, admin: AdminUser = Depends(get_cur
     try:
         return await wa.begin_registration(request, account)
     except wa.WebAuthnError as e:
-        raise api_error(400, E.FORBIDDEN, str(e))
+        raise api_error(400, e.code, str(e))
 
 
 @router.post("/webauthn/register/finish", response_model=SuccessResponse)
@@ -1033,7 +1090,7 @@ async def wa_register_finish(request: Request, data: WaRegisterFinish,
     try:
         await wa.finish_registration(request, data.token, data.credential, data.name)
     except wa.WebAuthnError as e:
-        raise api_error(400, E.FORBIDDEN, str(e))
+        raise api_error(400, e.code, str(e))
     return SuccessResponse(message="Passkey добавлен")
 
 
@@ -1063,7 +1120,7 @@ async def wa_login_begin(request: Request, data: WaLoginBegin):
     try:
         return await wa.begin_authentication(request, data.username)
     except wa.WebAuthnError as e:
-        raise api_error(400, E.FORBIDDEN, str(e))
+        raise api_error(400, e.code, str(e))
 
 
 @router.post("/webauthn/login/finish", response_model=LoginResponse)
@@ -1076,7 +1133,7 @@ async def wa_login_finish(request: Request, response: Response, data: WaLoginFin
     except wa.WebAuthnError as e:
         login_guard.record_failure(client_ip)
         log_auth_failure(client_ip, "passkey", "passkey", str(e))
-        raise api_error(401, E.INVALID_TOKEN, str(e))
+        raise api_error(401, e.code, str(e))
     login_guard.record_success(client_ip)
     username = acc.get("username") or (str(acc.get("telegram_id")) if acc.get("telegram_id") else f"admin{acc['id']}")
     subject = ("pwd:" + acc["username"]) if acc.get("username") else str(acc.get("telegram_id"))
@@ -1094,6 +1151,9 @@ async def wa_login_finish(request: Request, response: Response, data: WaLoginFin
 class OAuthCredsIn(BaseModel):
     client_id: str
     client_secret: str
+    # только для generic OIDC («oidc»): базовый URL провайдера и имя кнопки
+    issuer: Optional[str] = None
+    display_name: Optional[str] = None
 
 
 class OAuthCallbackIn(BaseModel):
@@ -1114,7 +1174,10 @@ async def oauth_set_provider(provider: str, data: OAuthCredsIn,
     from web.backend.core import oauth_svc as oa
     if not oa.is_provider(provider):
         raise api_error(404, E.FORBIDDEN, "Неизвестный провайдер")
-    await oa.save_creds(provider, data.client_id, data.client_secret)
+    if provider == "oidc" and not (data.issuer or "").strip():
+        raise api_error(400, E.INVALID_INPUT, "Для generic OIDC обязателен issuer URL")
+    await oa.save_creds(provider, data.client_id, data.client_secret,
+                        issuer=data.issuer, display_name=data.display_name)
     await write_audit_log(admin_id=admin.account_id, admin_username=admin.username,
                           action="oauth.provider.set", resource="oauth", resource_id=provider)
     return {"configured": oa.is_configured(provider)}
@@ -1137,7 +1200,7 @@ async def oauth_login_url(request: Request, provider: str):
     if not oa.is_provider(provider):
         raise api_error(404, E.FORBIDDEN, "Неизвестный провайдер")
     try:
-        return {"url": oa.build_authorize_url(request, provider, "login", None)}
+        return {"url": await oa.build_authorize_url(request, provider, "login", None)}
     except oa.OAuthError as e:
         raise api_error(400, E.FORBIDDEN, str(e))
 
@@ -1151,7 +1214,7 @@ async def oauth_link_url(request: Request, provider: str,
     if not oa.is_provider(provider):
         raise api_error(404, E.FORBIDDEN, "Неизвестный провайдер")
     try:
-        return {"url": oa.build_authorize_url(request, provider, "link", admin.account_id)}
+        return {"url": await oa.build_authorize_url(request, provider, "link", admin.account_id)}
     except oa.OAuthError as e:
         raise api_error(400, E.FORBIDDEN, str(e))
 

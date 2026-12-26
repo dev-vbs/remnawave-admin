@@ -14,7 +14,9 @@ def _fake_config(values):
 
 
 def _now_hhmm():
-    return datetime.now(timezone.utc).strftime("%H:%M")
+    # Время бэкапа задаётся в зоне отображения панели
+    from shared import timefmt
+    return timefmt.now().strftime("%H:%M")
 
 
 @pytest.fixture(autouse=True)
@@ -174,3 +176,142 @@ class TestDeadman:
                 patch.object(bs, "_notify_backup_failed", new_callable=AsyncMock) as mk_alert:
             await bs._check_deadman()
             mk_alert.assert_not_called()
+
+
+class TestScheduledBackupLog:
+    """Баг: заглушка _SchedulerAdmin не объявляла account_id, а _log_backup его
+    читает — AttributeError глушился, и плановый бэкап не попадал в backup_log:
+    в истории его нет, а deadman считает, что успешных бэкапов не было."""
+
+    @pytest.mark.asyncio
+    async def test_scheduled_backup_is_logged(self):
+        conn = AsyncMock()
+        svc = MagicMock()
+        svc.is_connected = True
+        svc.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+        svc.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
+        with patch("shared.database.db_service", svc), \
+                patch("web.backend.core.backup_s3.upload_if_enabled", new_callable=AsyncMock):
+            await bs._log_and_maybe_send("db.sql.gz", "database", 1, send_tg=False)
+        conn.execute.assert_awaited_once()
+        sql, *params = conn.execute.await_args.args
+        assert "INSERT INTO backup_log" in sql
+        assert params[3:5] == [None, "scheduler"]  # created_by_admin_id, created_by_username
+
+
+class TestApiErrorStringCode:
+    """Баг: api_error(400, "NO_CHAT_ID") падал AttributeError на str.value —
+    осмысленный 400 превращался в 500 Internal Server Error."""
+
+    def test_string_code_does_not_crash(self):
+        from web.backend.core.errors import api_error
+
+        exc = api_error(400, "NO_CHAT_ID", "Specify chat_id")
+        assert exc.status_code == 400
+        assert exc.detail["code"] == "NO_CHAT_ID"
+        assert exc.detail["detail"] == "Specify chat_id"
+
+    def test_string_code_without_detail(self):
+        from web.backend.core.errors import api_error
+
+        exc = api_error(404, "SOME_UNKNOWN_CODE")
+        assert exc.status_code == 404
+        assert exc.detail["code"] == "SOME_UNKNOWN_CODE"
+        assert exc.detail["detail"] == "SOME_UNKNOWN_CODE"
+
+    def test_enum_code_still_works(self):
+        from web.backend.core.errors import E, api_error
+
+        exc = api_error(404, E.NOT_FOUND)
+        assert exc.detail["code"] == E.NOT_FOUND.value
+        assert exc.detail["detail"] == "Resource not found"
+
+
+class TestResolveBackupTgDestination:
+    """Баг: web-backend читал notifications_chat_id только из env — значение,
+    заданное через UI (БД bot_config), игнорировалось, бэкап падал NO_CHAT_ID."""
+
+    def _settings(self, chat_id=None, topic=None, general_topic=None, backups_topic=None):
+        s = MagicMock()
+        s.notifications_chat_id = chat_id
+        # Задаём явно: у MagicMock любой атрибут «существует», а int() от
+        # него молча даёт 1 — незаданный общий топик выглядел бы как топик №1.
+        s.notifications_topic_id = general_topic
+        s.notifications_topic_backups = backups_topic
+        s.get_topic_for.return_value = topic
+        return s
+
+    def _cfg(self, values):
+        cfg = MagicMock()
+        cfg.get.side_effect = lambda key, default=None: values.get(key, default)
+        return cfg
+
+    def test_db_value_wins_over_env(self):
+        from web.backend.core import backup_service
+
+        cfg = self._cfg({"notifications_chat_id": -100123,
+                         "notifications_topic_service": 42})
+        with patch("shared.notification_config.config_service", cfg), \
+             patch("web.backend.core.config.get_web_settings",
+                   return_value=self._settings(chat_id="-100999", topic="7")):
+            chat_id, topic_id = backup_service.resolve_backup_tg_destination()
+        assert chat_id == "-100123"
+        assert topic_id == 42
+
+    def test_dedicated_backups_topic_wins(self):
+        """Свой топик бэкапов из UI главнее сервисного."""
+        from web.backend.core import backup_service
+
+        cfg = self._cfg({"notifications_chat_id": -100123,
+                         "notifications_topic_service": 42,
+                         "notifications_topic_backups": 77})
+        with patch("shared.notification_config.config_service", cfg), \
+             patch("web.backend.core.config.get_web_settings",
+                   return_value=self._settings(chat_id="-100999", topic="7")):
+            _, topic_id = backup_service.resolve_backup_tg_destination()
+        assert topic_id == 77
+
+    def test_backups_topic_from_env_beats_service_from_db(self):
+        """NOTIFICATIONS_TOPIC_BACKUPS в env тоже свой топик, а не общий фолбэк."""
+        from web.backend.core import backup_service
+
+        cfg = self._cfg({"notifications_chat_id": -100123,
+                         "notifications_topic_service": 42})
+        with patch("shared.notification_config.config_service", cfg), \
+             patch("web.backend.core.config.get_web_settings",
+                   return_value=self._settings(chat_id="-100999", topic="7", backups_topic="88")):
+            _, topic_id = backup_service.resolve_backup_tg_destination()
+        assert topic_id == 88
+
+    def test_general_db_topic_used_when_service_topic_unset(self):
+        """Общий топик из UI раньше терялся — бэкап уходил в корень чата."""
+        from web.backend.core import backup_service
+
+        cfg = self._cfg({"notifications_chat_id": -100123,
+                         "notifications_topic_id": 55})
+        with patch("shared.notification_config.config_service", cfg), \
+             patch("web.backend.core.config.get_web_settings",
+                   return_value=self._settings(chat_id="-100999")):
+            chat_id, topic_id = backup_service.resolve_backup_tg_destination()
+        assert chat_id == "-100123"
+        assert topic_id == 55
+
+    def test_env_fallback_when_db_empty(self):
+        from web.backend.core import backup_service
+
+        with patch("shared.notification_config.config_service", self._cfg({})), \
+             patch("web.backend.core.config.get_web_settings",
+                   return_value=self._settings(chat_id="-100999", topic="7")):
+            chat_id, topic_id = backup_service.resolve_backup_tg_destination()
+        assert chat_id == "-100999"
+        assert topic_id == 7
+
+    def test_none_when_nothing_configured(self):
+        from web.backend.core import backup_service
+
+        with patch("shared.notification_config.config_service", self._cfg({})), \
+             patch("web.backend.core.config.get_web_settings",
+                   return_value=self._settings()):
+            chat_id, topic_id = backup_service.resolve_backup_tg_destination()
+        assert chat_id is None
+        assert topic_id is None

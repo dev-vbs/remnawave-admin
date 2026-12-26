@@ -9,7 +9,7 @@ from email.utils import formataddr, formatdate, make_msgid
 from typing import Any, Dict, List, Optional
 
 from shared.db_schema import EMAIL_QUEUE_TABLE, DOMAIN_CONFIG_TABLE
-from shared.db_query import select_sql, insert_sql, update_sql
+from shared.db_query import select_sql, update_sql
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,16 @@ def _append_noreply_notice_html(body_html: str) -> str:
     return body_html + _NOREPLY_NOTICE_HTML
 
 
+def _delivery_mode() -> str:
+    """direct — напрямую на MX получателя (порт 25); brevo — через HTTP API Brevo."""
+    try:
+        from shared.config_service import config_service
+        mode = str(config_service.get("mailserver_delivery_mode", "direct") or "direct")
+    except Exception:  # noqa: BLE001 — без конфига работаем как раньше
+        return "direct"
+    return "brevo" if mode.strip().lower() == "brevo" else "direct"
+
+
 class OutboundMailQueue:
     """Background queue processor for outgoing emails.
 
@@ -46,6 +56,8 @@ class OutboundMailQueue:
 
     POLL_INTERVAL = 10  # seconds
     BATCH_SIZE = 10
+    # Дольше одной доставки (до трёх MX по 30 с таймаута) с запасом.
+    STALE_SENDING_MINUTES = 10
 
     def __init__(self):
         self._task: Optional[asyncio.Task] = None
@@ -82,45 +94,21 @@ class OutboundMailQueue:
         category: Optional[str] = None,
         priority: int = 0,
         domain_id: Optional[int] = None,
+        ignore_suppression: bool = False,
+        headers: Optional[Dict[str, str]] = None,
     ) -> Optional[int]:
-        """Add an email to the outbound queue. Returns the queue row id."""
-        try:
-            from shared.database import db_service
-            async with db_service.acquire() as conn:
-                # Auto-resolve domain_id from sender address
-                if domain_id is None:
-                    sender_domain = from_email.split("@")[-1] if "@" in from_email else None
-                    if sender_domain:
-                        domain_id = await conn.fetchval(
-                            select_sql(DOMAIN_CONFIG_TABLE, "id",
-                                "WHERE domain = $1 AND is_active = true"),
-                            sender_domain,
-                        )
+        """Add an email to the outbound queue. Returns the queue row id.
 
-                # Rate limit check
-                if domain_id:
-                    allowed = await self._check_rate_limit(conn, domain_id)
-                    if not allowed:
-                        logger.warning(
-                            "Rate limit exceeded for domain_id=%d (effective hourly cap reached)",
-                            domain_id,
-                        )
-                        return None
+        Сама постановка — в ``shared.mail_queue``: ставит письма и бот.
+        """
+        from shared.mail_queue import enqueue
 
-                row_id = await conn.fetchval(
-                    insert_sql(EMAIL_QUEUE_TABLE,
-                        ["domain_id", "from_email", "from_name", "to_email", "subject",
-                         "body_text", "body_html", "category", "priority", "status", "next_attempt_at"],
-                        values="$1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', NOW()",
-                        returning="id"),
-                    domain_id, from_email, from_name, to_email, subject,
-                    body_text, body_html, category, priority,
-                )
-                logger.info("Enqueued email id=%s to=%s subj=%s", row_id, to_email, subject[:60])
-                return row_id
-        except Exception as e:
-            logger.error("Failed to enqueue email: %s", e)
-            return None
+        return await enqueue(
+            from_email=from_email, to_email=to_email, subject=subject,
+            body_text=body_text, body_html=body_html, from_name=from_name,
+            category=category, priority=priority, domain_id=domain_id,
+            ignore_suppression=ignore_suppression, headers=headers,
+        )
 
     # ── Background loop ───────────────────────────────────────────
 
@@ -135,6 +123,30 @@ class OutboundMailQueue:
                 logger.error("Queue loop error: %s", e)
                 await asyncio.sleep(5)
 
+    async def _recover_stale_sending(self, conn) -> int:
+        """Вернуть в очередь письма, застрявшие в ``sending``.
+
+        Статус ставится перед доставкой, а выборка берёт только ``pending`` и
+        ``failed``. Если процесс остановлен посреди отправки (рестарт после
+        обновления, OOM, ребут), письмо иначе не уйдёт никогда и не станет
+        ``failed``. ``attempts`` уже увеличен при переходе в ``sending``,
+        так что ``max_attempts`` продолжает работать.
+        """
+        result = await conn.execute(
+            update_sql(EMAIL_QUEUE_TABLE,
+                "status = 'failed', last_error = 'stale sending state (process restarted)', "
+                "next_attempt_at = NOW()",
+                "status = 'sending' AND last_attempt_at < NOW() - make_interval(mins => $1)"),
+            self.STALE_SENDING_MINUTES,
+        )
+        try:
+            recovered = int(str(result).rsplit(" ", 1)[-1])
+        except ValueError:
+            recovered = 0
+        if recovered:
+            logger.warning("Recovered %d email(s) stuck in 'sending'", recovered)
+        return recovered
+
     async def _process_queue(self):
         """Pick up pending emails and attempt delivery."""
         try:
@@ -143,6 +155,7 @@ class OutboundMailQueue:
                 return
 
             async with db_service.acquire() as conn:
+                await self._recover_stale_sending(conn)
                 rows = await conn.fetch(
                     f"""
                     SELECT eq.*, dc.domain, dc.dkim_selector, dc.dkim_private_key,
@@ -187,26 +200,33 @@ class OutboundMailQueue:
 
         try:
             # Build the email message
-            msg = self._build_message(row)
-            raw_bytes = msg.as_bytes()
+            attachments = await self._load_attachments(queue_id)
+            msg = self._build_message(row, attachments)
 
-            # DKIM sign if domain config available
-            if row.get("dkim_private_key") and row.get("dkim_selector") and row.get("domain"):
-                from web.backend.core.mail.dkim_manager import sign_message
-                raw_bytes = sign_message(
-                    raw_bytes, row["domain"], row["dkim_selector"], row["dkim_private_key"],
+            if _delivery_mode() == "brevo":
+                # Хостер режет 25/587 — письмо уходит по HTTPS в Brevo; DKIM
+                # и доставка до MX получателя на их стороне.
+                smtp_response = await self._deliver_brevo(row, attachments, msg)
+            else:
+                raw_bytes = msg.as_bytes()
+
+                # DKIM sign if domain config available
+                if row.get("dkim_private_key") and row.get("dkim_selector") and row.get("domain"):
+                    from web.backend.core.mail.dkim_manager import sign_message
+                    raw_bytes = sign_message(
+                        raw_bytes, row["domain"], row["dkim_selector"], row["dkim_private_key"],
+                    )
+
+                # Resolve MX and deliver
+                rcpt_domain = to_email.split("@")[-1]
+                mx_hosts = await self._resolve_mx(rcpt_domain)
+                if not mx_hosts:
+                    raise RuntimeError(f"No MX records found for {rcpt_domain}")
+
+                smtp_response = await self._deliver_smtp(
+                    mx_hosts, from_email, to_email, raw_bytes,
+                    sender_domain=row.get("domain"),
                 )
-
-            # Resolve MX and deliver
-            rcpt_domain = to_email.split("@")[-1]
-            mx_hosts = await self._resolve_mx(rcpt_domain)
-            if not mx_hosts:
-                raise RuntimeError(f"No MX records found for {rcpt_domain}")
-
-            smtp_response = await self._deliver_smtp(
-                mx_hosts, from_email, to_email, raw_bytes,
-                sender_domain=row.get("domain"),
-            )
 
             # Success
             async with db_service.acquire() as conn:
@@ -242,7 +262,29 @@ class OutboundMailQueue:
             logger.warning("Email delivery failed: id=%s err=%s (attempt %d/%d)",
                            queue_id, error_msg[:100], attempts, max_attempts)
 
-    def _build_message(self, row: Dict[str, Any]) -> EmailMessage:
+    async def _load_attachments(self, queue_id: int) -> List[Dict[str, Any]]:
+        """Файлы, прикреплённые к письму при отправке."""
+        from shared.db_schema import EMAIL_ATTACHMENTS_TABLE
+        from shared.database import db_service
+        try:
+            async with db_service.acquire() as conn:
+                rows = await conn.fetch(
+                    select_sql(EMAIL_ATTACHMENTS_TABLE,
+                        "filename, content_type, content", "WHERE queue_id = $1"),
+                    queue_id,
+                )
+            return [dict(r) for r in rows]
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Failed to load attachments for queue id=%s: %s", queue_id, e)
+            return []
+
+    # Заголовки, которые разрешено задавать вызывающему. Список закрытый:
+    # через произвольные заголовки можно подменить получателя или подделать
+    # результаты проверок, а письмо уходит уже с нашей DKIM-подписью.
+    _ALLOWED_EXTRA_HEADERS = ("In-Reply-To", "References", "Reply-To")
+
+    def _build_message(self, row: Dict[str, Any],
+                       attachments: Optional[List[Dict[str, Any]]] = None) -> EmailMessage:
         """Build an EmailMessage from a queue row."""
         msg = EmailMessage()
         msg["Subject"] = row["subject"]
@@ -256,14 +298,32 @@ class OutboundMailQueue:
         msg["Date"] = formatdate(localtime=True)
         msg["Message-ID"] = make_msgid(domain=row.get("domain") or "localhost")
 
-        # List-Unsubscribe header (recommended by spam filters)
+        # List-Unsubscribe header (recommended by spam filters). One-Click
+        # (List-Unsubscribe-Post, RFC 8058) is defined only for an https URI,
+        # so with a mailto-only header it is not sent — Gmail/Yahoo treat the
+        # combination as malformed.
         domain = row.get("domain")
         if domain:
             msg["List-Unsubscribe"] = f"<mailto:unsubscribe@{domain}>"
-            msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
 
         body_text = row.get("body_text") or ""
         body_html = row.get("body_html")
+
+        # Заголовки ветки переписки: без них ответ у получателя открывается
+        # отдельным письмом, а не под исходным сообщением.
+        extra = row.get("headers") or {}
+        if isinstance(extra, str):
+            try:
+                import json
+                extra = json.loads(extra)
+            except ValueError:
+                extra = {}
+        headers: Dict[str, str] = {}
+        if isinstance(extra, dict):
+            for name in self._ALLOWED_EXTRA_HEADERS:
+                value = extra.get(name) or extra.get(name.lower())
+                if value:
+                    headers[name] = str(value)[:2000]
 
         # Mark auto-generated mail sent from a noreply mailbox so clients suppress
         # auto-replies and discourage replies (the noreply mailbox does not accept mail).
@@ -271,9 +331,11 @@ class OutboundMailQueue:
         if from_email.lower().startswith("noreply@"):
             msg["Auto-Submitted"] = "auto-generated"
             msg["X-Auto-Response-Suppress"] = "All"
-            body_text = f"{body_text}{_NOREPLY_NOTICE_TEXT}"
-            if body_html:
-                body_html = _append_noreply_notice_html(body_html)
+            # С Reply-To ответы ждут на другом ящике — просьба не отвечать тогда врёт
+            if "Reply-To" not in headers:
+                body_text = f"{body_text}{_NOREPLY_NOTICE_TEXT}"
+                if body_html:
+                    body_html = _append_noreply_notice_html(body_html)
 
         if body_html:
             msg.set_content(body_text, subtype="plain", charset="utf-8")
@@ -281,7 +343,49 @@ class OutboundMailQueue:
         else:
             msg.set_content(body_text, subtype="plain", charset="utf-8")
 
+        for name, value in headers.items():
+            if name not in msg:
+                msg[name] = value
+
+        for att in attachments or []:
+            content_type = att.get("content_type") or "application/octet-stream"
+            maintype, _, subtype = content_type.partition("/")
+            try:
+                msg.add_attachment(
+                    att["content"],
+                    maintype=maintype or "application",
+                    subtype=subtype or "octet-stream",
+                    filename=att.get("filename") or "attachment",
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Failed to attach %s: %s", att.get("filename"), e)
+
         return msg
+
+    async def _deliver_brevo(self, row: Dict[str, Any], attachments: List[Dict[str, Any]],
+                             msg: EmailMessage) -> str:
+        """Отправка через HTTP API Brevo. Текст и HTML берём из уже собранного
+        письма — с пометками noreply и заголовками ветки, как при прямой доставке."""
+        from shared.config_service import config_service
+        from web.backend.core.mail import brevo_api
+
+        api_key = str(config_service.get("mailserver_brevo_api_key", "") or "").strip()
+        if not api_key:
+            raise RuntimeError("Brevo: API-ключ не задан (Настройки → Почтовый сервер)")
+        text_part = msg.get_body(preferencelist=("plain",))
+        html_part = msg.get_body(preferencelist=("html",))
+        headers = {
+            name: str(msg[name])
+            for name in ("In-Reply-To", "References", "Reply-To") if msg[name]
+        }
+        payload = brevo_api.build_payload(
+            from_email=row["from_email"], from_name=row.get("from_name"),
+            to_email=row["to_email"], subject=row["subject"],
+            body_text=text_part.get_content() if text_part is not None else "",
+            body_html=html_part.get_content() if html_part is not None else None,
+            headers=headers, attachments=attachments,
+        )
+        return await brevo_api.send_email(api_key, payload)
 
     async def _resolve_mx(self, domain: str) -> List[str]:
         """Resolve MX records for a domain, sorted by priority."""
@@ -359,39 +463,6 @@ class OutboundMailQueue:
                 logger.warning("Plain SMTP also failed for %s: %s", host, e)
 
         raise RuntimeError(f"All MX hosts failed: {last_error}")
-
-    def _effective_hourly_limit(self, domain_limit: Optional[int]) -> int:
-        """Resolve the effective hourly send cap for a domain.
-
-        A positive per-domain ``max_send_per_hour`` is an explicit override.
-        Otherwise (0 / NULL) the domain inherits the global default from
-        settings (``mailserver_max_send_per_hour``). A result ``<= 0`` means
-        unlimited. This is what makes the "Лимит отправки в час" setting in the
-        UI actually take effect — historically it was read nowhere.
-        """
-        if domain_limit and domain_limit > 0:
-            return int(domain_limit)
-        try:
-            from shared.config_service import config_service
-            return int(config_service.get("mailserver_max_send_per_hour", 100) or 0)
-        except Exception:
-            return 100
-
-    async def _check_rate_limit(self, conn, domain_id: int) -> bool:
-        """Check if the domain is within its effective hourly send limit."""
-        row = await conn.fetchrow(
-            select_sql(DOMAIN_CONFIG_TABLE, "max_send_per_hour", "WHERE id = $1"), domain_id,
-        )
-        limit = self._effective_hourly_limit(row["max_send_per_hour"] if row else None)
-        if limit <= 0:
-            return True  # unlimited
-
-        sent_count = await conn.fetchval(
-            select_sql(EMAIL_QUEUE_TABLE, "COUNT(*)",
-                "WHERE domain_id = $1 AND created_at > NOW() - INTERVAL '1 hour'"),
-            domain_id,
-        )
-        return (sent_count or 0) < limit
 
 
 # Global instance

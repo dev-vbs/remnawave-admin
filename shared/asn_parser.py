@@ -390,11 +390,14 @@ class ASNParser:
                 'lod': 1  # Level of detail: 1 = ASN only
             }
             
-            response = await client.get(url, params=params)
+            # Список всех ASN страны RIPE отдаёт заметно медленнее одиночных
+            # запросов — на общих 30 секундах он регулярно не укладывается,
+            # и синк тихо заканчивался строкой «ASN для России не найдены»
+            response = await client.get(url, params=params, timeout=httpx.Timeout(120.0))
             response.raise_for_status()
-            
+
             data = response.json()
-            
+
             asn_list = []
             if 'data' in data and 'resources' in data['data']:
                 resources = data['data']['resources']
@@ -462,6 +465,22 @@ class ASNParser:
             return False
     
     async def sync_russian_asn_database(self, limit: Optional[int] = None) -> Dict[str, int]:
+        """Синхронизация базы ASN с записью статуса в sync_metadata.
+
+        Статус пишется здесь, а не у вызывающих: синхронизацию запускают и
+        «Настройки», и бот, и в «Настройках» должен быть виден итог любой.
+        """
+        try:
+            stats = await self._sync_russian_asn_database(limit)
+        except Exception as e:
+            await self.db.update_sync_metadata(key="asn", status="error", error_message=str(e))
+            raise
+        await self.db.update_sync_metadata(
+            key="asn", status="success", records_synced=stats["success"] + stats["skipped"],
+        )
+        return stats
+
+    async def _sync_russian_asn_database(self, limit: Optional[int] = None) -> Dict[str, int]:
         """
         Синхронизирует базу ASN по РФ из RIPE Database.
         

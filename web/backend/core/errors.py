@@ -23,11 +23,16 @@ class ErrorCode(str, Enum):
     ADMIN_NOT_FOUND = "ADMIN_NOT_FOUND"
     NOT_AN_ADMIN = "NOT_AN_ADMIN"
     INVALID_PASSWORD = "INVALID_PASSWORD"
+    WEAK_PASSWORD = "WEAK_PASSWORD"
     PASSWORD_UPDATE_FAILED = "PASSWORD_UPDATE_FAILED"
     INVALID_USERNAME = "INVALID_USERNAME"
     FORBIDDEN = "FORBIDDEN"
     EMAIL_NOT_CONFIGURED = "EMAIL_NOT_CONFIGURED"
     RESET_TOKEN_INVALID = "RESET_TOKEN_INVALID"
+    PASSKEY_DOMAIN_UNKNOWN = "PASSKEY_DOMAIN_UNKNOWN"
+    PASSKEY_CHALLENGE_EXPIRED = "PASSKEY_CHALLENGE_EXPIRED"
+    PASSKEY_NOT_FOUND = "PASSKEY_NOT_FOUND"
+    PASSKEY_VERIFICATION_FAILED = "PASSKEY_VERIFICATION_FAILED"
 
     # ── Admins ────────────────────────────────────────────────
     USERNAME_EXISTS = "USERNAME_EXISTS"
@@ -96,7 +101,10 @@ class ErrorCode(str, Enum):
 
     # ── Violations ────────────────────────────────────────────
     VIOLATION_NOT_FOUND = "VIOLATION_NOT_FOUND"
+    TELEGRAM_NOT_CONFIGURED = "TELEGRAM_NOT_CONFIGURED"
     VIOLATION_UPDATE_FAILED = "VIOLATION_UPDATE_FAILED"
+    NOTICE_MARKUP_INVALID = "NOTICE_MARKUP_INVALID"
+    NOTICE_NO_CHANNEL = "NOTICE_NO_CHANNEL"
     WHITELIST_ADD_FAILED = "WHITELIST_ADD_FAILED"
     WHITELIST_USER_NOT_FOUND = "WHITELIST_USER_NOT_FOUND"
 
@@ -137,9 +145,14 @@ class ErrorCode(str, Enum):
     NO_OUTBOUND_DOMAIN = "NO_OUTBOUND_DOMAIN"
     QUEUE_ITEM_NOT_FOUND = "QUEUE_ITEM_NOT_FOUND"
     MESSAGE_NOT_FOUND = "MESSAGE_NOT_FOUND"
+    ATTACHMENT_NOT_FOUND = "ATTACHMENT_NOT_FOUND"
+    SUPPRESSION_NOT_FOUND = "SUPPRESSION_NOT_FOUND"
 
     # ── Reports / ASN ─────────────────────────────────────────
     REPORT_NOT_FOUND = "REPORT_NOT_FOUND"
+    API_KEY_NOT_FOUND = "API_KEY_NOT_FOUND"
+    WEBHOOK_NOT_FOUND = "WEBHOOK_NOT_FOUND"
+    SCOPE_NOT_ALLOWED = "SCOPE_NOT_ALLOWED"
     ASN_NOT_FOUND = "ASN_NOT_FOUND"
 
     # ── Backups ─────────────────────────────────────────────────
@@ -147,6 +160,7 @@ class ErrorCode(str, Enum):
     BACKUP_CREATE_FAILED = "BACKUP_CREATE_FAILED"
     BACKUP_RESTORE_FAILED = "BACKUP_RESTORE_FAILED"
     BACKUP_DELETE_FAILED = "BACKUP_DELETE_FAILED"
+    BACKUP_S3_FAILED = "BACKUP_S3_FAILED"
     IMPORT_FAILED = "IMPORT_FAILED"
     INVALID_FILENAME = "INVALID_FILENAME"
 
@@ -174,6 +188,12 @@ E = ErrorCode
 # Default human-readable messages per code (English fallback)
 _DEFAULT_MESSAGES: dict[str, str] = {
     E.ADMIN_NOT_FOUND: "Admin not found",
+    E.PASSKEY_DOMAIN_UNKNOWN: "Could not determine the panel address for passkeys",
+    E.PASSKEY_CHALLENGE_EXPIRED: "The passkey request has expired, start again",
+    E.PASSKEY_NOT_FOUND: "Passkey not found",
+    E.PASSKEY_VERIFICATION_FAILED: "Passkey verification failed",
+    E.TELEGRAM_NOT_CONFIGURED: "Telegram notifications are not configured: set the bot token and chat.",
+    E.WEAK_PASSWORD: "Password does not meet the requirements: 8+ characters, lowercase and uppercase Latin letters, a digit and a special character, no Cyrillic.",
     E.USERNAME_EXISTS: "Username already exists",
     E.ROLE_NOT_FOUND: "Role not found",
     E.CANNOT_MODIFY_SELF: "Cannot modify your own account",
@@ -206,6 +226,8 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     E.NODE_NOT_FOUND: "Node not found",
     E.HOST_NOT_FOUND: "Host not found",
     E.VIOLATION_NOT_FOUND: "Violation not found",
+    E.NOTICE_MARKUP_INVALID: "Telegram will not accept this markup",
+    E.NOTICE_NO_CHANNEL: "At least one delivery channel is required",
     E.AUTOMATION_NOT_FOUND: "Automation rule not found",
     E.SETTING_NOT_FOUND: "Setting not found",
     E.SETTING_READONLY: "Setting is read-only",
@@ -214,7 +236,12 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     E.CHANNEL_NOT_FOUND: "Channel not found",
     E.ALERT_RULE_NOT_FOUND: "Alert rule not found",
     E.DOMAIN_NOT_FOUND: "Domain not found",
+    E.ATTACHMENT_NOT_FOUND: "Attachment not found",
+    E.SUPPRESSION_NOT_FOUND: "Suppressed address not found",
     E.REPORT_NOT_FOUND: "Report not found",
+    E.API_KEY_NOT_FOUND: "API key not found",
+    E.WEBHOOK_NOT_FOUND: "Webhook not found",
+    E.SCOPE_NOT_ALLOWED: "You cannot grant an API key rights you do not have yourself.",
     E.ASN_NOT_FOUND: "ASN not found",
     E.BLOCKED_IP_NOT_FOUND: "Blocked IP not found",
     E.BLOCKED_IP_DUPLICATE: "IP already blocked",
@@ -224,6 +251,7 @@ _DEFAULT_MESSAGES: dict[str, str] = {
     E.BACKUP_CREATE_FAILED: "Failed to create backup",
     E.BACKUP_RESTORE_FAILED: "Failed to restore backup",
     E.BACKUP_DELETE_FAILED: "Failed to delete backup",
+    E.BACKUP_S3_FAILED: "S3 storage operation failed",
     E.IMPORT_FAILED: "Import failed",
     E.INVALID_FILENAME: "Invalid filename",
     E.QUOTA_EXCEEDED: "Resource quota exceeded",
@@ -241,21 +269,25 @@ _DEFAULT_MESSAGES: dict[str, str] = {
 
 def api_error(
     status_code: int,
-    code: ErrorCode,
+    code: ErrorCode | str,
     detail: str | None = None,
 ) -> HTTPException:
     """Create an HTTPException with a structured error code.
 
     Args:
         status_code: HTTP status code (400, 404, 500, etc.)
-        code: ErrorCode enum value
+        code: ErrorCode enum value or a plain string code. Часть вызовов
+            передаёт код строкой ("NO_CHAT_ID") — раньше это роняло сам
+            api_error (AttributeError на .value) и превращало осмысленный
+            400 в невнятный 500.
         detail: Human-readable message. If None, uses default for the code.
 
     Returns:
         HTTPException with JSON body {"detail": "...", "code": "ERROR_CODE"}
     """
-    message = detail or _DEFAULT_MESSAGES.get(code, code.value)
+    code_value = code.value if isinstance(code, ErrorCode) else str(code)
+    message = detail or _DEFAULT_MESSAGES.get(code, code_value)
     return HTTPException(
         status_code=status_code,
-        detail={"detail": message, "code": code.value},
+        detail={"detail": message, "code": code_value},
     )

@@ -9,11 +9,14 @@ from web.backend.api.deps import get_current_admin, AdminUser, require_permissio
 from web.backend.core.cache import cached, CACHE_TTL_SHORT, CACHE_TTL_MEDIUM, CACHE_TTL_LONG
 from web.backend.core.rate_limit import limiter, RATE_ANALYTICS
 from web.backend.core.update_checker import get_latest_version
+from shared.db_query import select_sql
+from shared.db_schema import NODE_ATTACK_EVENTS_TABLE
 from web.backend.core.api_helper import (
     fetch_users_from_api, fetch_nodes_from_api, fetch_hosts_from_api,
     fetch_bandwidth_stats, fetch_nodes_realtime_usage,
-    fetch_nodes_usage_by_range, _normalize,
+    fetch_nodes_usage_by_range, parse_nodes_usage_series, _normalize,
 )
+from web.backend.core.errors import api_error, E
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
@@ -115,6 +118,24 @@ class NodeFleetItem(BaseModel):
     download_speed_bps: int = 0
     upload_speed_bps: int = 0
     metrics_updated_at: Optional[str] = None
+    agent_version: Optional[str] = None
+    # Сетевые метрики хоста — есть только у агента 1.3.0+
+    net_rx_bps: Optional[int] = None
+    net_tx_bps: Optional[int] = None
+    net_rx_pps: Optional[int] = None
+    net_tx_pps: Optional[int] = None
+    net_rx_drop_ps: Optional[int] = None
+    net_tx_drop_ps: Optional[int] = None
+    conntrack_count: Optional[int] = None
+    conntrack_max: Optional[int] = None
+    tcp_established: Optional[int] = None
+    tcp_syncookies_ps: Optional[int] = None
+    tcp_listen_drop_ps: Optional[int] = None
+    under_attack: bool = False
+    attack_severity: Optional[str] = None
+    # Свой сервер (не нода панели): без Xray, юзеров и трафика — только метрики агента
+    is_external: bool = False
+    description: Optional[str] = None
 
 
 class NodeFleetResponse(BaseModel):
@@ -124,6 +145,8 @@ class NodeFleetResponse(BaseModel):
     online: int = 0
     offline: int = 0
     disabled: int = 0
+    # Эталонная версия node-agent — фронт сравнивает с agent_version ноды
+    latest_agent_version: str = ""
 
 
 class SystemComponentStatus(BaseModel):
@@ -138,6 +161,19 @@ class SystemComponentsResponse(BaseModel):
     components: List[SystemComponentStatus] = []
     uptime_seconds: Optional[int] = None
     version: str = ""
+
+
+class PanelConfigWarning(BaseModel):
+    """Настройка панели, из-за которой часть админки работает вхолостую."""
+    key: str  # ключ для локализации на фронте
+    severity: str = "warning"
+
+
+class PanelConfigurationResponse(BaseModel):
+    """Конфигурация панели и разбор её последствий для админки."""
+    available: bool = False  # False — панель старее 3.2.0 либо недоступна
+    configuration: Dict[str, Any] = {}
+    warnings: List[PanelConfigWarning] = []
 
 
 async def _get_users_data() -> List[Dict[str, Any]]:
@@ -537,9 +573,11 @@ async def get_timeseries(
                     start_dt, now, bucket_minutes=60,
                 )
             else:
-                # 7d / 30d — use Panel API daily data + supplement today with snapshots
+                # 7d / 30d — use Panel API daily data + supplement today with snapshots.
+                # Панель режет сутки по UTC и «по» считает включительно: конец —
+                # сегодня, иначе в конце графика висит пустое завтра (#302)
                 start_str = start_dt.strftime('%Y-%m-%d')
-                end_str = (now + timedelta(days=1)).strftime('%Y-%m-%d')
+                end_str = now.strftime('%Y-%m-%d')
 
                 resp = await fetch_nodes_usage_by_range(
                     start=start_str, end=end_str, top_nodes_limit=50,
@@ -553,28 +591,12 @@ async def get_timeseries(
                         if uid:
                             node_names[uid] = name
 
-                    series = resp.get('series', [])
-                    if isinstance(series, list) and series:
-                        for entry in series:
-                            if not isinstance(entry, dict):
-                                continue
-                            ts = entry.get('date') or entry.get('timestamp') or ''
-                            total = 0
-                            per_node: Dict[str, int] = {}
-                            for key, val in entry.items():
-                                if key in ('date', 'timestamp'):
-                                    continue
-                                try:
-                                    v = int(float(val))
-                                except (ValueError, TypeError):
-                                    continue
-                                per_node[key] = v
-                                total += v
-                            if ts:
-                                points.append(TimeseriesPoint(timestamp=ts, value=total))
-                                node_points.append(NodeTimeseriesPoint(
-                                    timestamp=ts, total=total, nodes=per_node,
-                                ))
+                    for ts, per_node in parse_nodes_usage_series(resp):
+                        total = sum(per_node.values())
+                        points.append(TimeseriesPoint(timestamp=ts, value=total))
+                        node_points.append(NodeTimeseriesPoint(
+                            timestamp=ts, total=total, nodes=per_node,
+                        ))
 
                     if not points and top_nodes:
                         points, node_points = await _build_daily_points(
@@ -704,10 +726,10 @@ async def _build_daily_points(
 
     for day in days:
         day_str = day.strftime('%Y-%m-%d')
-        next_day_str = (day + timedelta(days=1)).strftime('%Y-%m-%d')
         try:
+            # «по» у панели включительно: запрос до следующего дня сложил бы два дня
             resp = await fetch_nodes_usage_by_range(
-                start=day_str, end=next_day_str, top_nodes_limit=50,
+                start=day_str, end=day_str, top_nodes_limit=50,
             )
             if resp:
                 total = 0
@@ -765,16 +787,14 @@ async def _compute_deltas() -> DeltaStats:
 
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     yesterday_start = today_start - timedelta(days=1)
-    end_str = (now + timedelta(days=1)).strftime('%Y-%m-%d')
+    today_str = today_start.strftime('%Y-%m-%d')
+    yesterday_str = yesterday_start.strftime('%Y-%m-%d')
 
     try:
-        today_resp = await fetch_nodes_usage_by_range(
-            start=today_start.strftime('%Y-%m-%d'), end=end_str,
-        )
-        yesterday_resp = await fetch_nodes_usage_by_range(
-            start=yesterday_start.strftime('%Y-%m-%d'),
-            end=today_start.strftime('%Y-%m-%d'),
-        )
+        # Каждый запрос — ровно одни сутки: «по» у панели включительно, и
+        # «со вчера по сегодня» захватывало сегодняшний трафик — дельта занижалась
+        today_resp = await fetch_nodes_usage_by_range(start=today_str, end=today_str)
+        yesterday_resp = await fetch_nodes_usage_by_range(start=yesterday_str, end=yesterday_str)
         today_traffic = _sum_top_nodes_total(today_resp) if today_resp else 0
         yesterday_traffic = _sum_top_nodes_total(yesterday_resp) if yesterday_resp else 0
         if yesterday_traffic > 0:
@@ -814,7 +834,8 @@ async def get_online_trend(
 ):
     """Bucketed online-users trend (cluster-wide).
 
-    Bucket sizing scales with period: 24h → 60min, 7d → 60min, 30d → 1440min (daily).
+    Bucket sizing scales with period: 24h → 1min, 7d → 60min, 30d → 1440min
+    (daily, по суткам часового пояса панели).
     """
     try:
         now = datetime.utcnow()
@@ -851,9 +872,7 @@ async def get_online_trend(
         )
     except Exception as e:
         logger.error("Error getting online trend: %s", e, exc_info=True)
-        return OnlineTrendResponse(
-            period=period, aggregation=aggregation, bucket_minutes=60, points=[],
-        )
+        raise api_error(500, E.INTERNAL_ERROR, "online trend failed")
 
 
 @router.get("/deltas", response_model=DeltaStats)
@@ -964,8 +983,38 @@ async def get_node_fleet(
                         if db_node.get('metrics_updated_at') is not None:
                             mua = db_node['metrics_updated_at']
                             n['metrics_updated_at'] = mua.isoformat() if hasattr(mua, 'isoformat') else str(mua)
+                        if db_node.get('agent_version'):
+                            n['agent_version'] = db_node['agent_version']
+                        # Сетевые метрики хоста (агент 1.3.0+). NULL значит «агент
+                        # столько не умеет» — тогда поле не трогаем вовсе
+                        for field in (
+                            'net_rx_bps', 'net_tx_bps', 'net_rx_pps', 'net_tx_pps',
+                            'net_rx_drop_ps', 'net_tx_drop_ps',
+                            'conntrack_count', 'conntrack_max',
+                            'tcp_established', 'tcp_syncookies_ps', 'tcp_listen_drop_ps',
+                        ):
+                            if db_node.get(field) is not None:
+                                n[field] = db_node[field]
         except Exception as e:
             logger.debug("Fleet: DB metrics enrichment failed: %s", e)
+
+        # Ноды, по которым прямо сейчас открыто событие атаки
+        try:
+            from shared.database import db_service
+            if db_service.is_connected:
+                async with db_service.acquire() as conn:
+                    rows = await conn.fetch(
+                        select_sql(NODE_ATTACK_EVENTS_TABLE, "node_uuid, severity",
+                                   "WHERE ended_at IS NULL")
+                    )
+                attacks = {str(r['node_uuid']): r['severity'] for r in rows}
+                for n in nodes:
+                    severity = attacks.get(str(n.get('uuid')))
+                    if severity:
+                        n['under_attack'] = True
+                        n['attack_severity'] = severity
+        except Exception as e:
+            logger.debug("Fleet: attack state fetch failed: %s", e)
 
         # Build response items
         fleet_items = []
@@ -987,7 +1036,12 @@ async def get_node_fleet(
             last_seen = n.get('last_seen_at')
             if last_seen and not isinstance(last_seen, str):
                 try:
-                    last_seen = last_seen.isoformat()
+                    # naive datetime = UTC у нас; без tz-суффикса JS-клиент
+                    # распарсит как локальное время и «был в сети» соврёт
+                    if getattr(last_seen, 'tzinfo', None) is None:
+                        last_seen = last_seen.isoformat() + 'Z'
+                    else:
+                        last_seen = last_seen.isoformat()
                 except Exception as e:
                     logger.debug("Date conversion failed: %s", e)
                     last_seen = str(last_seen)
@@ -1036,6 +1090,9 @@ async def get_node_fleet(
                 download_speed_bps=int(n.get('download_speed_bps') or 0),
                 upload_speed_bps=int(n.get('upload_speed_bps') or 0),
                 metrics_updated_at=metrics_updated,
+                agent_version=n.get('agent_version'),
+                is_external=bool(n.get('is_external')),
+                description=n.get('description') or None,
             ))
 
         # Sort: offline first (problematic), then online, then disabled
@@ -1049,12 +1106,14 @@ async def get_node_fleet(
 
         fleet_items.sort(key=sort_key)
 
+        from shared.agent_version import LATEST_AGENT_VERSION
         return NodeFleetResponse(
             nodes=fleet_items,
             total=len(fleet_items),
             online=online,
             offline=offline,
             disabled=disabled,
+            latest_agent_version=LATEST_AGENT_VERSION,
         )
 
     except Exception as e:
@@ -1257,3 +1316,44 @@ async def release_history(
     """Get all GitHub releases newer than the currently installed version."""
     from web.backend.core.update_checker import get_release_history
     return await get_release_history()
+
+
+@router.get("/system/panel-configuration", response_model=PanelConfigurationResponse)
+@limiter.limit(RATE_ANALYTICS)
+async def get_panel_configuration(
+    request: Request,
+    admin: AdminUser = Depends(require_permission("analytics", "view")),
+):
+    """Конфигурация панели (Remnawave 3.2.0+) и её последствия для админки.
+
+    В панелях старее 3.2.0 эндпоинта нет — тогда отдаём available=False, и
+    фронт просто не показывает блок вместо того, чтобы ронять ошибку.
+    """
+    from shared.api_client import api_client
+
+    try:
+        result = await api_client.get_system_configuration()
+    except Exception as e:
+        logger.debug("Panel configuration is unavailable: %s", e)
+        return PanelConfigurationResponse()
+
+    config = result.get("response", result) if isinstance(result, dict) else {}
+    if not isinstance(config, dict) or not config:
+        return PanelConfigurationResponse()
+
+    notifications = config.get("notifications") or {}
+    service = config.get("service") or {}
+
+    warnings: List[PanelConfigWarning] = []
+    # Без вебхука админка узнаёт об изменениях только на следующем синке:
+    # уведомления и мгновенное обновление карточек работать не будут.
+    if notifications.get("webhook") is False:
+        warnings.append(PanelConfigWarning(key="webhook_disabled"))
+    # История запросов подписки — источник для анализа устройств и user-agent
+    # в детекторе нарушений; выключена в панели — детектор частично слеп.
+    if service.get("disableSrhRecords") is True:
+        warnings.append(PanelConfigWarning(key="srh_disabled"))
+    if service.get("disableUserUsageRecords") is True:
+        warnings.append(PanelConfigWarning(key="user_usage_disabled"))
+
+    return PanelConfigurationResponse(available=True, configuration=config, warnings=warnings)

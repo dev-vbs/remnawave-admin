@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Optional, List
 
 from fastapi import APIRouter, Depends, Query, HTTPException, Request
+from pydantic import BaseModel, Field
+from uuid import uuid4
 
 # Add src to path for importing bot services
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent))
@@ -16,18 +18,152 @@ from shared.db_query import select_sql, update_sql
 
 from web.backend.api.deps import get_current_admin, AdminUser, require_permission, require_quota, get_client_ip
 from web.backend.core.errors import api_error, E
-from web.backend.core.audit import write_audit_log
+from web.backend.core.audit import audit_changes, write_audit_log
 from web.backend.core.rbac import get_scope, check_access, resolve_allowed_actions_map
 from web.backend.core.api_helper import (
     fetch_nodes_from_api, fetch_nodes_realtime_usage,
     fetch_nodes_usage_by_range, _normalize,
 )
-from web.backend.schemas.node import NodeListItem, NodeDetail, NodeCreate, NodeUpdate
+from web.backend.schemas.node import NodeListItem, NodeDetail, NodeCreate, NodeReorder, NodeUpdate
+from shared.exceptions import ValidationError as ApiValidationError
 from web.backend.schemas.common import PaginatedResponse, SuccessResponse
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+AGENT_INSTALL_SCRIPT_URL = (
+    "https://raw.githubusercontent.com/Case211/remnawave-admin/main/node-agent/install.sh"
+)
+#: Куда installer кладётся на ноде перед запуском.
+AGENT_INSTALL_SCRIPT_PATH = "/tmp/rwa-node-agent-install.sh"
+
+
+def build_agent_install_command(
+    node_uuid: str, base_url: str, token: str, ws_secret: str
+) -> str:
+    """Команда установки агента, которую оператор копирует в консоль ноды.
+
+    Скачиваем скрипт в файл и только потом запускаем, а не льём в bash по
+    конвейеру. raw.githubusercontent.com ограничивает частоту запросов и на
+    превышении отвечает 429 — при `curl | bash` телом этого ответа становится
+    текст ошибки, и bash пытается его выполнить: оператор видит
+    «429:: command not found» и не понимает, при чём тут вообще GitHub.
+
+    С `-f` curl на такой ответ возвращает ошибку и ничего не пишет в файл, а
+    `--retry` переживает короткие всплески лимита.
+    """
+    return (
+        f"curl -fsSL --retry 3 --retry-delay 2 {AGENT_INSTALL_SCRIPT_URL} "
+        f"-o {AGENT_INSTALL_SCRIPT_PATH} && "
+        f"bash {AGENT_INSTALL_SCRIPT_PATH} --uuid {node_uuid} --url {base_url} "
+        f"--token {token} --ws-secret {ws_secret}"
+    )
+
+
+# ВАЖНО: роутер монтируется с префиксом /api/v2/nodes — путь здесь БЕЗ /nodes.
+# Статический роут обязан быть объявлен раньше динамического /{node_uuid}.
+@router.get("/agent-meta")
+async def agent_meta(admin: AdminUser = Depends(require_permission("nodes", "view"))):
+    """Метаданные node-agent: эталонная версия для сравнения в UI."""
+    from shared.agent_version import LATEST_AGENT_VERSION
+    return {"latest_agent_version": LATEST_AGENT_VERSION}
+
+
+def _public_base_url(request: Request) -> str:
+    """Адрес панели, каким его видит нода: Origin или X-Forwarded-Host за прокси."""
+    origin = request.headers.get("origin")
+    if origin:
+        return origin
+    forwarded_host = request.headers.get("x-forwarded-host")
+    if forwarded_host:
+        forwarded_proto = request.headers.get("x-forwarded-proto", "https")
+        return f"{forwarded_proto}://{forwarded_host}"
+    return str(request.base_url).rstrip("/")
+
+
+# ── Свои серверы (не ноды панели) ────────────────────────────────
+
+
+class ExternalServerCreate(BaseModel):
+    """Сервер для Fleet без панели: бот, панель, база — что угодно с Docker."""
+    name: str = Field(..., min_length=1, max_length=100)
+    address: str = Field("", max_length=255)
+    description: Optional[str] = Field(None, max_length=500)
+
+
+@router.post("/external", status_code=201)
+async def create_external_server(
+    body: ExternalServerCreate,
+    request: Request,
+    admin: AdminUser = Depends(require_permission("nodes", "edit")),
+):
+    """Добавить свой сервер в мониторинг: строка nodes с is_external,
+    токен агента и готовая команда установки одним ответом."""
+    from shared.database import db_service
+    from shared.agent_tokens import set_node_agent_token
+    from web.backend.core.config import get_web_settings
+
+    if not db_service.is_connected:
+        raise api_error(503, E.DB_UNAVAILABLE)
+
+    node_uuid = str(uuid4())
+    name = body.name.strip()
+    address = (body.address or "").strip()
+    description = (body.description or "").strip() or None
+    if not await db_service.create_external_node(node_uuid, name, address, description):
+        raise api_error(500, E.INTERNAL_ERROR)
+
+    token = await set_node_agent_token(db_service, node_uuid)
+    if not token:
+        await db_service.delete_external_node(node_uuid)
+        raise api_error(500, E.TOKEN_GENERATE_FAILED)
+
+    install_cmd = build_agent_install_command(
+        node_uuid, _public_base_url(request), token, get_web_settings().secret_key,
+    )
+    await write_audit_log(
+        admin_id=admin.account_id,
+        admin_username=admin.username,
+        action="node.create_external_server",
+        resource="nodes",
+        resource_id=node_uuid,
+        details=json.dumps({"name": name, "address": address}),
+        ip_address=get_client_ip(request),
+    )
+    return {
+        "uuid": node_uuid, "name": name, "address": address,
+        "token": token, "install_command": install_cmd,
+    }
+
+
+@router.delete("/external/{node_uuid}")
+async def delete_external_server(
+    node_uuid: str,
+    request: Request,
+    admin: AdminUser = Depends(require_permission("nodes", "edit")),
+):
+    """Убрать свой сервер из мониторинга. Только строки с is_external —
+    ноду панели этим путём не удалить."""
+    from shared.database import db_service
+
+    if not await check_access(admin, "node", node_uuid, "edit"):
+        raise api_error(403, E.FORBIDDEN)
+    if not db_service.is_connected:
+        raise api_error(503, E.DB_UNAVAILABLE)
+    if not await db_service.delete_external_node(node_uuid):
+        raise api_error(404, E.NODE_NOT_FOUND)
+
+    await write_audit_log(
+        admin_id=admin.account_id,
+        admin_username=admin.username,
+        action="node.delete_external_server",
+        resource="nodes",
+        resource_id=node_uuid,
+        details=json.dumps({"node_uuid": node_uuid}),
+        ip_address=get_client_ip(request),
+    )
+    return {"success": True}
 
 
 def _ensure_node_snake_case(node: dict) -> dict:
@@ -36,6 +172,7 @@ def _ensure_node_snake_case(node: dict) -> dict:
     mappings = {
         'isDisabled': 'is_disabled',
         'isConnected': 'is_connected',
+        'isExternal': 'is_external',
         'isXrayRunning': 'is_xray_running',
         'xrayVersion': 'xray_version',
         'trafficLimitBytes': 'traffic_limit_bytes',
@@ -92,6 +229,13 @@ def _ensure_node_snake_case(node: dict) -> dict:
             mem_used = stats.get("memoryUsed")
             if mem_total and mem_used and mem_total > 0:
                 result["memoryUsage"] = round(mem_used / mem_total * 100, 1)
+    # Профиль и inbound'ы ноды — для окна правки
+    profile = result.get("configProfile")
+    if isinstance(profile, dict):
+        result.setdefault("config_profile_uuid", profile.get("activeConfigProfileUuid"))
+        result.setdefault("active_inbound_uuids", [
+            ib.get("uuid") for ib in profile.get("activeInbounds") or [] if isinstance(ib, dict) and ib.get("uuid")
+        ])
     for camel, snake in mappings.items():
         if camel in result and snake not in result:
             result[snake] = result[camel]
@@ -134,6 +278,9 @@ async def list_nodes(
     try:
         nodes = await _get_nodes_list()
         nodes = [_ensure_node_snake_case(n) for n in nodes]
+        # Свои серверы — не ноды: без Xray и юзеров, действия панели к ним
+        # не применимы. Их место — Fleet.
+        nodes = [n for n in nodes if not n.get("is_external")]
 
         # Enrich with per-node today traffic from date-range endpoint (persistent)
         try:
@@ -189,8 +336,18 @@ async def list_nodes(
                         n["has_agent_token"] = state["has_agent_token"]
                         n["agent_v2_connected"] = state["agent_v2_connected"]
                         n["agent_v2_last_ping"] = state["agent_v2_last_ping"]
+                        n["agent_version"] = state.get("agent_version")
         except Exception as e:
             logger.debug("Agent state enrichment failed: %s", e)
+
+        # Шейпер ноды — для бейджа на карточке
+        try:
+            from web.backend.core import shaper_rollout
+            shaper_states = await shaper_rollout.node_states()
+            for n in nodes:
+                n["shaper_state"] = shaper_states.get(str(n.get("uuid", "")).lower())
+        except Exception as e:
+            logger.debug("Shaper state enrichment failed: %s", e)
 
         # Apply access-policy scope (whitelist by UUID/tag)
         scope = await get_scope(admin, "node", "view")
@@ -263,6 +420,13 @@ async def get_node(
     admin: AdminUser = Depends(require_permission("nodes", "view")),
 ):
     """Get detailed node information."""
+    # Не-UUID (например, промахнувшийся статический путь) — чистый 404,
+    # а не поход в Panel API с мусором и необработанный 500.
+    import uuid as _uuid
+    try:
+        _uuid.UUID(node_uuid)
+    except ValueError:
+        raise api_error(404, E.NODE_NOT_FOUND)
     if not await check_access(admin, "node", node_uuid, "view"):
         raise api_error(403, E.FORBIDDEN)
     try:
@@ -352,6 +516,13 @@ async def update_node(
         from shared.api_client import api_client
 
         update_data = data.model_dump(exclude_unset=True)
+        before = None
+        try:
+            from shared.database import db_service
+            if db_service.is_connected:
+                before = await db_service.get_node_by_uuid(node_uuid)
+        except Exception:
+            logger.debug("update_node: no previous state for %s", node_uuid)
         result = await api_client.update_node(node_uuid, **update_data)
 
         # Upstream API wraps data in 'response' key
@@ -363,7 +534,8 @@ async def update_node(
             action="node.update",
             resource="nodes",
             resource_id=node_uuid,
-            details=json.dumps({"fields": list(update_data.keys())}),
+            details=json.dumps({"name": (node or {}).get("name") if isinstance(node, dict) else None,
+                                "changes": audit_changes(before, update_data)}, default=str),
             ip_address=get_client_ip(request),
         )
 
@@ -371,8 +543,61 @@ async def update_node(
 
     except ImportError:
         raise api_error(503, E.API_SERVICE_UNAVAILABLE)
+    except ApiValidationError as e:
+        # Панель объяснила, что не так (занятый порт, чужой inbound…) — отдаём как есть
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
+        logger.error("Node %s update failed: %s", node_uuid, e)
         raise HTTPException(status_code=400, detail="Internal server error")
+
+
+@router.post("/reorder", response_model=SuccessResponse)
+async def reorder_nodes(
+    data: NodeReorder,
+    request: Request,
+    admin: AdminUser = Depends(require_permission("nodes", "edit")),
+):
+    """Сохранить порядок нод в панели — он же порядок локаций в подписке.
+
+    Порядок общий для всех, поэтому менять его может только админ без
+    ограничений по нодам: иначе он переставил бы и ноды, которых не видит.
+    """
+    if await get_scope(admin, "node", "edit") is not None:
+        raise api_error(403, E.FORBIDDEN)
+    if len(set(data.uuids)) != len(data.uuids):
+        raise HTTPException(status_code=422, detail="Duplicate node uuids")
+    try:
+        from shared.api_client import api_client
+
+        result = await api_client.reorder_nodes(
+            [{"uuid": uuid, "viewPosition": i} for i, uuid in enumerate(data.uuids)]
+        )
+    except ApiValidationError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error("Node reorder failed: %s", e)
+        raise api_error(502, E.API_SERVICE_UNAVAILABLE)
+
+    # Панель вернула ноды с новым порядком — кладём их в базу сразу, не ждём синка
+    nodes = result.get("response") if isinstance(result, dict) else None
+    if isinstance(nodes, list):
+        try:
+            from shared.database import db_service
+            if db_service.is_connected:
+                await db_service.bulk_upsert_nodes(nodes)
+        except Exception as e:
+            logger.warning("Reordered nodes not stored locally, next sync will: %s", e)
+
+    await write_audit_log(
+        admin_id=admin.account_id,
+        admin_username=admin.username,
+        action="node.reorder",
+        resource="nodes",
+        resource_id="",
+        details=json.dumps({"count": len(data.uuids), "uuids": data.uuids[:100]}),
+        ip_address=get_client_ip(request),
+    )
+    return {"success": True}
 
 
 @router.delete("/{node_uuid}", response_model=SuccessResponse)
@@ -597,25 +822,12 @@ async def get_agent_install_command(
             )
 
         # Build install command
-        base_url = str(request.base_url).rstrip("/")
-        # Use Origin or X-Forwarded-Host for proper public URL
-        origin = request.headers.get("origin")
-        forwarded_host = request.headers.get("x-forwarded-host")
-        forwarded_proto = request.headers.get("x-forwarded-proto", "https")
-        if origin:
-            base_url = origin
-        elif forwarded_host:
-            base_url = f"{forwarded_proto}://{forwarded_host}"
+        base_url = _public_base_url(request)
 
-        script_url = "https://raw.githubusercontent.com/Case211/remnawave-admin/main/node-agent/install.sh"
         # Include WS secret key so agent can verify HMAC-signed commands
         from web.backend.core.config import get_web_settings
         ws_secret = get_web_settings().secret_key
-        install_cmd = (
-            f"curl -sSL {script_url} | "
-            f"bash -s -- --uuid {node_uuid} --url {base_url} --token {token} "
-            f"--ws-secret {ws_secret}"
-        )
+        install_cmd = build_agent_install_command(node_uuid, base_url, token, ws_secret)
 
         return {
             "install_command": install_cmd,
@@ -755,7 +967,6 @@ async def bulk_install_commands(
         base_url = f"{forwarded_proto}://{forwarded_host}"
 
     ws_secret = get_web_settings().secret_key
-    script_url = "https://raw.githubusercontent.com/Case211/remnawave-admin/main/node-agent/install.sh"
 
     results = []
     success, failed = 0, 0
@@ -778,11 +989,7 @@ async def bulk_install_commands(
                     continue
                 tokens_generated += 1
 
-            install_cmd = (
-                f"curl -sSL {script_url} | "
-                f"bash -s -- --uuid {node_uuid} --url {base_url} --token {token} "
-                f"--ws-secret {ws_secret}"
-            )
+            install_cmd = build_agent_install_command(node_uuid, base_url, token, ws_secret)
             results.append(BulkNodeInstallItem(
                 node_uuid=node_uuid, name=name, token=token,
                 install_command=install_cmd,

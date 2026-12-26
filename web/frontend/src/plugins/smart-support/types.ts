@@ -120,6 +120,12 @@ export interface CorrelationCluster {
   affected_users: number
   window_start: string
   window_end: string
+  /** Кластер подтверждался последним прогоном воркера или уже утих.
+   *  Плагин старее 1.4.1 поля не присылает — тогда считаем «идёт сейчас»,
+   *  как вело себя прежнее поведение с мгновенным снимком. */
+  is_active?: boolean
+  /** Сколько минут назад кластер подтверждался в последний раз. */
+  age_minutes?: number | null
 }
 
 export interface ViolationCard {
@@ -172,13 +178,10 @@ export interface ReportResponse {
 }
 
 /**
- * 402 payload shape returned by the plugin's license-stub router.
+ * 402 payload shape — общий для всех платных плагинов, реэкспорт для
+ * обратной совместимости импортов внутри smart-support.
  */
-export interface LicenseError {
-  plugin: string
-  license_state: 'expired' | 'missing'
-  code: 'license_expired' | 'license_required'
-}
+export type { LicenseError } from '@/components/plugins/license'
 
 /**
  * Mirrors ``ThresholdSettings`` in ``schemas.py`` — every key is optional
@@ -203,30 +206,40 @@ export interface ThresholdSettings {
   correlation_max_age_minutes?: number | null
 }
 
+/** Провайдеры, которых плагин умеет звать. Порядок — очередь фолбэка. */
+export type AIProviderName = 'gemini' | 'groq' | 'openrouter' | 'anthropic'
+
+/**
+ * Один провайдер в настройках. Ключ наружу не отдаётся никогда — только
+ * признак «задан»; чтобы сменить, его присылают заново.
+ */
+export interface AIProviderSettings {
+  provider: AIProviderName
+  key_set: boolean
+  model?: string | null
+}
+
 export interface AISettingsOut {
   enabled: boolean
-  provider_chain: string[]
-  gemini_key_set: boolean
-  groq_key_set: boolean
-  openrouter_key_set: boolean
-  gemini_model?: string | null
-  groq_model?: string | null
-  openrouter_model?: string | null
+  provider_chain: AIProviderName[]
+  providers: AIProviderSettings[]
+  outage_lookup_enabled: boolean
 }
 
 export interface AISettingsIn {
   enabled?: boolean
-  provider_chain?: string[]
-  gemini_api_key?: string
-  groq_api_key?: string
-  openrouter_api_key?: string
-  gemini_model?: string
-  groq_model?: string
-  openrouter_model?: string
+  provider_chain?: AIProviderName[]
+  /** провайдер → ключ; пустая строка стирает */
+  keys?: Record<string, string>
+  /** провайдер → модель; пустая строка возвращает модель по умолчанию */
+  models?: Record<string, string>
+  outage_lookup_enabled?: boolean
 }
 
+/** Состояние провайдера в моменте — чтобы объяснить, почему разбора нет. */
 export interface AIProviderStatus {
-  name: string
+  provider: AIProviderName
+  configured: boolean
   available: boolean
   cooldown_seconds_remaining: number
   last_error?: string | null
@@ -234,7 +247,8 @@ export interface AIProviderStatus {
 
 export interface AIStatusResponse {
   enabled: boolean
-  chain: AIProviderStatus[]
+  configured: boolean
+  providers: AIProviderStatus[]
 }
 
 export interface ActionParamSpec {
@@ -285,4 +299,64 @@ export interface SessionEntry {
 export interface SessionListResponse {
   items: SessionEntry[]
   total: number
+}
+
+
+// ── общий справочник клиентских приложений ────────────────────────────────
+// Ведут его все панели вместе: любая предлагает правку, остальные голосуют,
+// в справочник она попадает решением владельца сервера лицензий.
+
+export interface ClientIssue {
+  id?: number | null
+  version_min?: string | null
+  version_max?: string | null
+  platform?: string | null
+  os_min?: string | null
+  os_max?: string | null
+  severity: 'low' | 'medium' | 'high'
+  title: string
+  detail?: string | null
+  workaround?: string | null
+}
+
+export interface ClientApp {
+  id: string
+  title?: string | null
+  latest_version?: string | null
+  /** Под одним User-Agent ходят разные сборки — версия не сравнивается. */
+  ambiguous: boolean
+  notes?: string | null
+  issues: ClientIssue[]
+}
+
+export interface ClientReferenceResponse {
+  apps: ClientApp[]
+  catalog_version: number
+}
+
+export interface Submission {
+  id: number
+  kind: 'app' | 'issue'
+  app_id: string
+  payload: Record<string, unknown>
+  comment: string
+  status: 'pending' | 'accepted' | 'rejected'
+  votes_up: number
+  votes_down: number
+  /** Голос этой панели: 1 согласна, -1 нет, 0 не голосовала. */
+  my_vote: number
+  /** Предложение отправлено с этой панели — за своё не голосуют. */
+  mine: boolean
+  created_at: string
+}
+
+export interface SubmissionListResponse {
+  submissions: Submission[]
+}
+
+export interface SubmissionIn {
+  kind: 'app' | 'issue'
+  app_id: string
+  payload: Record<string, unknown>
+  comment?: string
 }

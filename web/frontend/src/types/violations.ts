@@ -1,3 +1,19 @@
+export interface ViolationRecap {
+  total: number
+  annulled: number
+  days: number
+  last_at?: string | null
+}
+
+export interface ViolationHistoryItem {
+  id: number
+  detected_at: string
+  score: number
+  recommended_action: string
+  action_taken?: string | null
+  reason?: string | null
+}
+
 export interface Violation {
   id: number
   user_uuid: string
@@ -9,12 +25,16 @@ export interface Violation {
   recommended_action: string
   confidence: number
   action_taken: string | null
+  /** Админам ушло оповещение о нарушении — это не предупреждение клиенту. */
   notified: boolean
+  /** Когда клиента предупредили по этому нарушению (violation_notices). */
+  client_notified_at?: string | null
   detected_at: string
   reasons?: string[]
   countries?: string[]
   status?: string
   admin_comment?: string | null
+  recap?: ViolationRecap | null
 }
 
 export interface ViolationDetail {
@@ -34,6 +54,8 @@ export interface ViolationDetail {
   device_score: number
   hwid_score: number
   reasons: string[]
+  recap?: ViolationRecap | null
+  history?: ViolationHistoryItem[]
   countries: string[]
   asn_types: string[]
   ips: string[]
@@ -41,8 +63,11 @@ export interface ViolationDetail {
   action_taken_at: string | null
   action_taken_by: number | null
   notified_at: string | null
+  client_notified_at?: string | null
   raw_data: Record<string, unknown> | null
   admin_comment?: string | null
+  /** Источник скора, когда анализаторы подключений в нём не участвовали: 'torrent' | 'external'. */
+  score_source?: string | null
   hwid_matched_users?: Array<{
     uuid: string
     username: string

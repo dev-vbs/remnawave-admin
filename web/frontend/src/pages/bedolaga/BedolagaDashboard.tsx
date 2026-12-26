@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import {
   Users,
@@ -24,6 +24,8 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { InfoTooltip } from '@/components/InfoTooltip'
+import { EventsFeed } from '@/components/bedolaga/EventsFeed'
+import { usePermissionStore } from '@/store/permissionStore'
 import { cn } from '@/lib/utils'
 
 // ── Types ──
@@ -72,6 +74,9 @@ interface MaintenanceData {
 
 export default function BedolagaDashboard() {
   const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  // В ленте имена клиентов и суммы — как и сами клиенты, нужен bedolaga_customers
+  const canViewCustomers = usePermissionStore((s) => s.hasPermission('bedolaga_customers', 'view'))
 
   const { data: statusData } = useQuery({
     queryKey: ['bedolaga-status'],
@@ -95,6 +100,12 @@ export default function BedolagaDashboard() {
     queryFn: () => client.get('/bedolaga/health').then((r) => r.data),
     enabled: isConfigured === true, staleTime: 60_000, retry: 1,
   })
+  // Что из разделов админки умеет эта версия бота
+  const { data: capabilities } = useQuery<{ activity: boolean }>({
+    queryKey: ['bedolaga-capabilities'],
+    queryFn: () => client.get('/bedolaga/capabilities').then((r) => r.data),
+    enabled: isConfigured === true && health?.status === 'ok', staleTime: 600_000, retry: 0,
+  })
   const { data: maintenance, refetch: refetchMaintenance } = useQuery<MaintenanceData>({
     queryKey: ['bedolaga-maintenance'],
     queryFn: () => client.get('/bedolaga/maintenance').then((r) => r.data),
@@ -102,7 +113,10 @@ export default function BedolagaDashboard() {
   })
 
   const isLoading = overviewLoading
-  const refetchAll = () => { refetchOverview(); refetchFull(); refetchHealth(); refetchMaintenance() }
+  const refetchAll = () => {
+    refetchOverview(); refetchFull(); refetchHealth(); refetchMaintenance()
+    queryClient.invalidateQueries({ queryKey: ['bedolaga-events'] })
+  }
 
   // Not configured
   if (isConfigured === false) {
@@ -166,6 +180,12 @@ export default function BedolagaDashboard() {
           </Button>
         </div>
       </div>
+
+      {capabilities && !capabilities.activity && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-300">
+          {t('bedolaga.capabilities.noActivity', { version: health?.bot_version ?? '?' })}
+        </div>
+      )}
 
       {/* ── Top stat cards ── */}
       {isLoading ? (
@@ -401,6 +421,8 @@ export default function BedolagaDashboard() {
           {Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-48 rounded-xl" />)}
         </div>
       )}
+
+      {isConfigured === true && canViewCustomers && <EventsFeed />}
     </div>
   )
 }

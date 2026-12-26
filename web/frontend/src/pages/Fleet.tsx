@@ -1,5 +1,7 @@
-import { useState, useMemo, lazy, Suspense } from 'react'
+import { useState, useMemo, useEffect, lazy, Suspense } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { advancedAnalyticsApi } from '@/api/advancedAnalytics'
 import { useTabParam } from '@/lib/useTabParam'
 import { toast } from 'sonner'
 import { useTranslation } from 'react-i18next'
@@ -59,9 +61,11 @@ import { FleetTable } from '@/components/fleet/FleetTable'
 import { ViewToggle } from '@/components/ViewToggle'
 import { useViewMode } from '@/lib/useViewMode'
 import TerminalDialog from '@/components/fleet/TerminalDialog'
+import AddServerDialog from '@/components/fleet/AddServerDialog'
 import type { Script } from '@/components/fleet/ScriptCatalog'
 import type { ScheduledTask as FleetScheduledTask } from '@/api/fleet'
 import { ConfirmDialog } from '@/components/ConfirmDialog'
+import { AuditHistory } from '@/components/AuditHistory'
 import { SortableSection } from '@/components/SortableSection'
 import { useOrderPreference } from '@/lib/useOrderPreference'
 import {
@@ -146,6 +150,7 @@ function NodeDetailPanel({
   onRestart,
   onEnable,
   onDisable,
+  onDelete,
   isPending,
 }: {
   node: FleetNode
@@ -153,11 +158,14 @@ function NodeDetailPanel({
   onRestart: () => void
   onEnable: () => void
   onDisable: () => void
+  /** Только для своих серверов: убрать из мониторинга. */
+  onDelete?: () => void
   isPending: boolean
 }) {
   const { t } = useTranslation()
   const { formatBytes, formatSpeed, formatTimeAgo } = useFormatters()
   const status = getNodeStatus(node)
+  const [showHistory, setShowHistory] = useState(false)
 
   const formatUptime = (seconds: number | null | undefined): string => {
     if (!seconds || seconds <= 0) return '-'
@@ -179,30 +187,43 @@ function NodeDetailPanel({
             <div className="flex items-center gap-2 min-w-0">
               <Globe className="w-3.5 h-3.5 text-dark-300 shrink-0" />
               <span className="text-dark-200 shrink-0">{t('fleet.detail.address')}</span>
-              <span className="text-white ml-auto font-mono text-xs truncate max-w-[50%]">{node.address}:{node.port}</span>
-            </div>
-            <div className="flex items-center gap-2 min-w-0">
-              <Zap className="w-3.5 h-3.5 text-yellow-400 shrink-0" />
-              <span className="text-dark-200 shrink-0">{t('fleet.detail.xray')}</span>
-              <span className="text-white ml-auto font-mono text-xs">{node.xray_version || '-'}</span>
-            </div>
-            <div className="flex items-center gap-2 min-w-0">
-              <Activity className="w-3.5 h-3.5 text-dark-300 shrink-0" />
-              <span className="text-dark-200 truncate">{t('fleet.detail.xrayRunning')}</span>
-              <span className="ml-auto flex items-center gap-1.5 shrink-0">
-                {node.is_xray_running ? (
-                  <>
-                    <ShieldCheck className="w-4 h-4 text-green-400" />
-                    <span className="text-green-400 text-xs">{t('common.yes')}</span>
-                  </>
-                ) : (
-                  <>
-                    <ShieldAlert className="w-4 h-4 text-red-400" />
-                    <span className="text-red-400 text-xs">{t('common.no')}</span>
-                  </>
-                )}
+              <span className="text-white ml-auto font-mono text-xs truncate max-w-[50%]">
+                {node.is_external ? (node.address || '—') : `${node.address}:${node.port}`}
               </span>
             </div>
+            {node.is_external ? (
+              node.description && (
+                <div className="flex items-start gap-2 min-w-0">
+                  <Server className="w-3.5 h-3.5 text-dark-300 shrink-0 mt-0.5" />
+                  <span className="text-dark-100 text-xs break-words">{node.description}</span>
+                </div>
+              )
+            ) : (
+              <>
+                <div className="flex items-center gap-2 min-w-0">
+                  <Zap className="w-3.5 h-3.5 text-yellow-400 shrink-0" />
+                  <span className="text-dark-200 shrink-0">{t('fleet.detail.xray')}</span>
+                  <span className="text-white ml-auto font-mono text-xs">{node.xray_version || '-'}</span>
+                </div>
+                <div className="flex items-center gap-2 min-w-0">
+                  <Activity className="w-3.5 h-3.5 text-dark-300 shrink-0" />
+                  <span className="text-dark-200 truncate">{t('fleet.detail.xrayRunning')}</span>
+                  <span className="ml-auto flex items-center gap-1.5 shrink-0">
+                    {node.is_xray_running ? (
+                      <>
+                        <ShieldCheck className="w-4 h-4 text-green-400" />
+                        <span className="text-green-400 text-xs">{t('common.yes')}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ShieldAlert className="w-4 h-4 text-red-400" />
+                        <span className="text-red-400 text-xs">{t('common.no')}</span>
+                      </>
+                    )}
+                  </span>
+                </div>
+              </>
+            )}
             <div className="flex items-center gap-2 min-w-0">
               <Clock className="w-3.5 h-3.5 text-dark-300 shrink-0" />
               <span className="text-dark-200 truncate">{t('fleet.detail.lastSeen')}</span>
@@ -316,8 +337,25 @@ function NodeDetailPanel({
             </div>
           </div>
 
-          {/* Quick actions */}
-          {canEdit && (
+          {/* Quick actions: у своего сервера панели нет — только убрать из мониторинга */}
+          {canEdit && node.is_external && (
+            <>
+              <Separator />
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="h-8 gap-1.5 text-red-400 hover:text-red-300"
+                  disabled={isPending || !onDelete}
+                  onClick={onDelete}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {t('fleet.server.delete')}
+                </Button>
+              </div>
+            </>
+          )}
+          {canEdit && !node.is_external && (
             <>
               <Separator />
               <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -376,22 +414,49 @@ function NodeDetailPanel({
           )}
         </div>
       </div>
+      {!node.is_external && (
+        <div className="mt-4 pt-3 border-t border-[var(--glass-border)]">
+          <button
+            type="button"
+            onClick={() => setShowHistory((v) => !v)}
+            aria-expanded={showHistory}
+            className="text-xs font-medium text-dark-200 uppercase tracking-wider hover:text-white"
+          >
+            {t('audit.history')} {showHistory ? '▴' : '▾'}
+          </button>
+          {showHistory && (
+            <div className="mt-3">
+              <AuditHistory resource="nodes" resourceId={node.uuid} limit={10} />
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }
 
 // ── Main Component ───────────────────────────────────────────────
 
-export default function Fleet() {
+export type FleetTab = 'monitoring' | 'scripts' | 'history' | 'scheduled' | 'bulk'
+
+/**
+ * embedded — вкладки страницы «Сервера»: заголовок и переключатель вкладок
+ * рисует она, а сюда приходит только выбранная вкладка.
+ */
+export default function Fleet({ embedded = false, tab }: { embedded?: boolean; tab?: FleetTab } = {}) {
   const { t } = useTranslation()
   const { formatSpeed } = useFormatters()
   const queryClient = useQueryClient()
   const hasPermission = usePermissionStore((s) => s.hasPermission)
   const canEditNodes = hasPermission('fleet', 'edit')
+  // Свои серверы заводятся через /nodes/external — там право nodes:edit
+  const canAddServer = hasPermission('nodes', 'edit')
   const canTerminal = hasPermission('fleet', 'terminal')
   const canScripts = hasPermission('fleet', 'scripts')
 
-  const [activeTab, setActiveTab] = useTabParam('monitoring', ['monitoring', 'scripts', 'history', 'scheduled', 'bulk'])
+  const [urlTab, setUrlTab] = useTabParam<FleetTab>('monitoring', ['monitoring', 'scripts', 'history', 'scheduled', 'bulk'])
+  const activeTab = embedded ? tab ?? 'monitoring' : urlTab
+  const setActiveTab = setUrlTab
   const [sortField, setSortField] = useState<SortField>('status')
   const [sortDir, setSortDir] = useState<SortDir>('asc')
   const [expandedUuid, setExpandedUuid] = useState<string | null>(null)
@@ -401,17 +466,59 @@ export default function Fleet() {
 
   // Terminal state
   const [terminalNode, setTerminalNode] = useState<{ uuid: string; name: string } | null>(null)
+  const [addServerOpen, setAddServerOpen] = useState(false)
+  const [deleteServer, setDeleteServer] = useState<FleetNode | null>(null)
 
   // Script state
   const [runScript, setRunScript] = useState<Script | null>(null)
 
   // ── Data ──────────────────────────────────────────────────────
 
-  const { data: fleet, isLoading, isError, refetch } = useQuery({
+  const { data: fleet, isLoading, isFetching, isError, refetch } = useQuery({
     queryKey: ['fleet'],
     queryFn: fetchFleet,
     refetchInterval: 60_000,
   })
+
+  // Диплинк из уведомления: /fleet?node=<uuid> раскрывает карточку ноды и
+  // подводит к ней; параметр после этого снимается, чтобы не залипать
+  const [searchParams, setSearchParams] = useSearchParams()
+  const focusUuid = searchParams.get('node')
+  useEffect(() => {
+    if (!focusUuid || !fleet?.nodes.some((n) => n.uuid === focusUuid)) return
+    setExpandedUuid(focusUuid)
+    setSearchQuery('')
+    setStatusFilter('all')
+    requestAnimationFrame(() => {
+      document.querySelector(`[data-node-uuid="${focusUuid}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    })
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev)
+      next.delete('node')
+      return next
+    }, { replace: true })
+  }, [focusUuid, fleet, setSearchParams])
+
+  // История метрик за 24ч — один запрос на всю таблицу (сервер кэширует 5 мин);
+  // раскладываем в per-uuid серии для спарклайнов CPU/RAM/диска.
+  const { data: metricsHistory } = useQuery({
+    queryKey: ['node-metrics-history', '24h'],
+    queryFn: () => advancedAnalyticsApi.nodeMetricsHistory('24h'),
+    staleTime: 300_000,
+    enabled: viewMode === 'table',
+  })
+  const sparkHistory = useMemo(() => {
+    const out: Record<string, { cpu: number[]; memory: number[]; disk: number[] }> = {}
+    for (const point of metricsHistory?.timeseries || []) {
+      for (const [uuid, m] of Object.entries(point.nodes || {})) {
+        const s = (out[uuid] ??= { cpu: [], memory: [], disk: [] })
+        if (m.cpu != null) s.cpu.push(m.cpu)
+        if (m.memory != null) s.memory.push(m.memory)
+        if (m.disk != null) s.disk.push(m.disk)
+      }
+    }
+    return out
+  }, [metricsHistory])
 
   // ── Mutations ─────────────────────────────────────────────────
 
@@ -451,7 +558,19 @@ export default function Fleet() {
     },
   })
 
-  const mutationPending = restartNode.isPending || enableNode.isPending || disableNode.isPending
+  const deleteExternal = useMutation({
+    mutationFn: (uuid: string) => client.delete(`/nodes/external/${uuid}`),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['fleet'] })
+      toast.success(t('fleet.server.deleted'))
+      setDeleteServer(null)
+    },
+    onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      toast.error(t('fleet.toast.error'), { description: err.response?.data?.detail || err.message })
+    },
+  })
+
+  const mutationPending = restartNode.isPending || enableNode.isPending || disableNode.isPending || deleteExternal.isPending
 
   // ── Sorting ───────────────────────────────────────────────────
 
@@ -586,20 +705,28 @@ export default function Fleet() {
   return (
     <div className="space-y-6">
       {/* Page header */}
-      <div className="page-header">
-        <div>
-          <h1 className="page-header-title">{t('fleet.title')}</h1>
-          <p className="text-dark-200 mt-1 text-sm md:text-base">{t('fleet.subtitle')}</p>
-        </div>
+      <div className={embedded ? 'flex justify-end' : 'page-header'}>
+        {!embedded && (
+          <div>
+            <h1 className="page-header-title">{t('fleet.title')}</h1>
+            <p className="text-dark-200 mt-1 text-sm md:text-base">{t('fleet.subtitle')}</p>
+          </div>
+        )}
         <div className="flex items-center gap-2 self-start sm:self-auto">
           <Button
             variant="secondary"
             onClick={() => refetch()}
-            disabled={isLoading}
+            disabled={isFetching}
           >
-            <RefreshCw className={cn('w-4 h-4 mr-2', isLoading && 'animate-spin')} />
+            <RefreshCw className={cn('w-4 h-4 mr-2', isFetching && 'animate-spin')} />
             <span className="hidden sm:inline">{t('fleet.actions.refresh')}</span>
           </Button>
+          {canAddServer && (
+            <Button onClick={() => setAddServerOpen(true)}>
+              <Plus className="w-4 h-4 mr-2" />
+              <span className="hidden sm:inline">{t('fleet.server.add')}</span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -677,7 +804,7 @@ export default function Fleet() {
 
       {/* Tabs */}
       <Tabs value={activeTab} onValueChange={setActiveTab} className="animate-fade-in-up" style={{ animationDelay: '0.35s' }}>
-        <TabsList className="h-9">
+        <TabsList className={cn('h-9', embedded && 'hidden')}>
           <TabsTrigger value="monitoring" className="text-xs gap-1.5">
             <Activity className="w-3.5 h-3.5" />
             {t('fleet.tabs.monitoring')}
@@ -829,6 +956,7 @@ export default function Fleet() {
               onDisable={(uuid) => disableNode.mutate(uuid)}
               onTerminal={(n) => setTerminalNode({ uuid: n.uuid, name: n.name })}
               isPending={mutationPending}
+              history={sparkHistory}
             />
           ) : (
             <DndContext sensors={dndSensors} collisionDetection={closestCenter} onDragEnd={handleRowDragEnd}>
@@ -843,34 +971,37 @@ export default function Fleet() {
                 >
                   {sortedNodes.map((node) => (
                     <SortableSection key={node.uuid} id={node.uuid} handlePosition="top-left">
-                      {viewMode === 'compact' ? (
-                        <CompactNodeCard
-                          node={node}
-                          canEdit={canEditNodes}
-                          canTerminal={canTerminal}
-                          onRestart={(uuid) => restartNode.mutate(uuid)}
-                          onEnable={(uuid) => enableNode.mutate(uuid)}
-                          onDisable={(uuid) => disableNode.mutate(uuid)}
-                          onTerminal={(n) => setTerminalNode({ uuid: n.uuid, name: n.name })}
-                          isPending={mutationPending}
-                        />
-                      ) : (
-                        <NodeCard
-                          node={node}
-                          isExpanded={expandedUuid === node.uuid}
-                          onToggle={() => setExpandedUuid(expandedUuid === node.uuid ? null : node.uuid)}
-                          onTerminalConnect={canTerminal ? () => setTerminalNode({ uuid: node.uuid, name: node.name }) : undefined}
-                        >
-                          <NodeDetailPanel
+                      <div data-node-uuid={node.uuid}>
+                        {viewMode === 'compact' ? (
+                          <CompactNodeCard
                             node={node}
                             canEdit={canEditNodes}
-                            onRestart={() => restartNode.mutate(node.uuid)}
-                            onEnable={() => enableNode.mutate(node.uuid)}
-                            onDisable={() => disableNode.mutate(node.uuid)}
+                            canTerminal={canTerminal}
+                            onRestart={(uuid) => restartNode.mutate(uuid)}
+                            onEnable={(uuid) => enableNode.mutate(uuid)}
+                            onDisable={(uuid) => disableNode.mutate(uuid)}
+                            onTerminal={(n) => setTerminalNode({ uuid: n.uuid, name: n.name })}
                             isPending={mutationPending}
                           />
-                        </NodeCard>
-                      )}
+                        ) : (
+                          <NodeCard
+                            node={node}
+                            isExpanded={expandedUuid === node.uuid}
+                            onToggle={() => setExpandedUuid(expandedUuid === node.uuid ? null : node.uuid)}
+                            onTerminalConnect={canTerminal ? () => setTerminalNode({ uuid: node.uuid, name: node.name }) : undefined}
+                          >
+                            <NodeDetailPanel
+                              node={node}
+                              canEdit={canEditNodes}
+                              onRestart={() => restartNode.mutate(node.uuid)}
+                              onEnable={() => enableNode.mutate(node.uuid)}
+                              onDisable={() => disableNode.mutate(node.uuid)}
+                              onDelete={node.is_external ? () => setDeleteServer(node) : undefined}
+                              isPending={mutationPending}
+                            />
+                          </NodeCard>
+                        )}
+                      </div>
                     </SortableSection>
                   ))}
                 </div>
@@ -907,6 +1038,19 @@ export default function Fleet() {
           <BulkNodeOpsTab />
         </TabsContent>
       </Tabs>
+
+      {/* Свой сервер в мониторинг */}
+      <AddServerDialog open={addServerOpen} onOpenChange={setAddServerOpen} />
+
+      <ConfirmDialog
+        open={!!deleteServer}
+        onOpenChange={(open) => { if (!open) setDeleteServer(null) }}
+        title={t('fleet.server.deleteConfirmTitle')}
+        description={t('fleet.server.deleteConfirmDescription', { name: deleteServer?.name || '' })}
+        confirmLabel={t('common.delete')}
+        variant="destructive"
+        onConfirm={() => deleteServer && deleteExternal.mutate(deleteServer.uuid)}
+      />
 
       {/* Terminal Dialog */}
       {terminalNode && (
@@ -979,7 +1123,7 @@ function ScheduledTasksTab({ nodes }: { nodes: FleetNode[] }) {
 
   const tasks = Array.isArray(data?.items) ? data!.items : []
   const nodeOptions = useMemo(
-    () => nodes.map((n) => ({ uuid: n.uuid, name: n.name })),
+    () => nodes.map((n) => ({ uuid: n.uuid, name: n.name, address: n.address })),
     [nodes],
   )
 

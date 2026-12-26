@@ -12,10 +12,21 @@ from typing import Optional, List
 
 from shared.db_schema import BOT_CONFIG_TABLE
 from shared.db_query import select_sql, update_sql
+from shared.i18n import tr
+from shared.tg_card import CAPTION_LIMIT, Card, b, code, when, i as italic
 
 logger = logging.getLogger(__name__)
 
 BACKUP_DIR = Path(os.environ.get("BACKUP_DIR", "/app/backups"))
+
+# Дамп и загрузки ходят через процесс кусками, а не целиком: на базе в 750 МБ
+# бэкап поднимал RSS backend до гигабайта, на больших базах — до десятков.
+_CHUNK_BYTES = 1 << 20
+TELEGRAM_MAX_PART = 49 * 1024 * 1024  # лимит Telegram — 50 МБ на документ
+
+
+class BackupTooLarge(Exception):
+    """Загрузка превысила лимит размера."""
 
 
 def ensure_backup_dir() -> Path:
@@ -29,29 +40,34 @@ def ensure_backup_dir() -> Path:
 async def create_database_backup(database_url: str) -> dict:
     """Create a PostgreSQL dump using pg_dump.
 
+    Сжимает и пишет файл сам pg_dump — раньше весь plain-дамп проходил через
+    память процесса (communicate + gzip). Пока дамп пишется, файл лежит под
+    скрытым именем, чтобы не мелькать в списке бэкапов недописанным.
+
     Returns dict with filename, size_bytes, backup_type.
     """
     ensure_backup_dir()
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     filename = f"db_backup_{ts}.sql.gz"
     filepath = BACKUP_DIR / filename
+    partial = BACKUP_DIR / f".{filename}.part"
 
     try:
         proc = await asyncio.create_subprocess_exec(
             "pg_dump", database_url,
             "--no-owner", "--no-privileges", "--clean", "--if-exists",
-            stdout=asyncio.subprocess.PIPE,
+            "--compress=6", f"--file={partial}",
+            stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await proc.communicate()
+        _, stderr = await proc.communicate()
 
         if proc.returncode != 0:
+            partial.unlink(missing_ok=True)
+            _fire_backup_failed("database", stderr.decode(errors="replace"))
             raise RuntimeError(f"pg_dump failed: {stderr.decode()}")
 
-        # Compress with Python gzip (no need for external gzip binary)
-        with gzip_module.open(filepath, "wb") as f:
-            f.write(stdout)
-
+        partial.replace(filepath)
         size_bytes = filepath.stat().st_size
 
         from web.backend.core.webhook_security import fire_event
@@ -67,25 +83,28 @@ async def create_database_backup(database_url: str) -> dict:
             "backup_type": "database",
         }
     except FileNotFoundError:
+        _fire_backup_failed("database", "pg_dump not found")
         raise RuntimeError("pg_dump not found. Ensure PostgreSQL client tools are installed.")
 
 
+def _fire_backup_failed(backup_type: str, error: str) -> None:
+    from web.backend.core.webhook_security import fire_event
+    fire_event("backup.failed", {"backup_type": backup_type, "error": (error or "")[:500]})
+
+
 async def restore_database_backup(database_url: str, filename: str) -> None:
-    """Restore a PostgreSQL dump from a backup file."""
+    """Restore a PostgreSQL dump from a backup file.
+
+    Дамп льётся в psql кусками прямо из файла: распакованный он больше базы,
+    и держать его в памяти целиком — значит ловить OOM ровно в момент
+    восстановления.
+    """
     filepath = _safe_backup_path(filename)
     if filepath is None:
         raise ValueError(f"Invalid backup filename: {filename}")
     if not filepath.exists():
         raise FileNotFoundError(f"Backup file not found: {filename}")
 
-    # Read SQL data (decompress if gzipped)
-    if filename.endswith(".gz"):
-        with gzip_module.open(filepath, "rb") as f:
-            sql_data = f.read()
-    else:
-        sql_data = filepath.read_bytes()
-
-    # Feed SQL to psql via stdin.
     # ON_ERROR_STOP=1 makes psql abort (and return non-zero) on the first error
     # instead of silently skipping failed statements and reporting success.
     # --single-transaction wraps the whole restore in one transaction, so a
@@ -95,10 +114,24 @@ async def restore_database_backup(database_url: str, filename: str) -> None:
         "psql", database_url,
         "-v", "ON_ERROR_STOP=1", "--single-transaction",
         stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
     )
-    _, stderr = await psql.communicate(input=sql_data)
+    # stderr читаем параллельно с подачей: иначе psql, забив буфер stderr,
+    # встанет ждать нас, а мы — его.
+    stderr_task = asyncio.create_task(psql.stderr.read())
+    opener = gzip_module.open if filename.endswith(".gz") else open
+    try:
+        with opener(filepath, "rb") as src:
+            while chunk := src.read(_CHUNK_BYTES):
+                psql.stdin.write(chunk)
+                await psql.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # psql уже упал — причина в stderr ниже
+    finally:
+        psql.stdin.close()
+    await psql.wait()
+    stderr = await stderr_task
 
     if psql.returncode != 0:
         raise RuntimeError(f"psql restore failed: {stderr.decode()}")
@@ -156,7 +189,8 @@ async def export_config() -> dict:
             "backup_type": "config",
         }
     except Exception as e:
-        logger.error("Failed to export config: %s", e)
+        logger.error("Failed to export config: %s", e, exc_info=True)
+        _fire_backup_failed("config", str(e))
         raise
 
 
@@ -412,30 +446,32 @@ async def send_backup_to_telegram(
         raise ValueError("No Telegram bot token configured")
 
     file_size = filepath.stat().st_size
-    max_chunk = 49 * 1024 * 1024  # 49 MB (Telegram limit 50 MB)
     parts_sent = 0
 
-    if file_size <= max_chunk:
-        async with httpx.AsyncClient(timeout=120) as client:
-            data = {"chat_id": chat_id}
-            if topic_id:
-                data["message_thread_id"] = str(topic_id)
-            with open(filepath, "rb") as f:
-                resp = await client.post(
-                    f"https://api.telegram.org/bot{bot_token}/sendDocument",
-                    data=data,
-                    files={"document": (filename, f)},
-                )
-            if resp.status_code != 200:
-                raise RuntimeError(f"Telegram send failed: {resp.text[:200]}")
-            parts_sent = 1
+    from shared import tg_http
+    send_document = tg_http.method_url(bot_token, "sendDocument")
+
+    if file_size <= TELEGRAM_MAX_PART:
+        # Одним сообщением: карточка «бэкап готов» и сам файл внутри неё;
+        # не принял rich — тот же файл документом с подписью
+        from shared import tg_rich
+
+        card = backup_card(filename, file_size)
+        sent = await tg_rich.send_rich_or_html(
+            bot_token, chat_id, card.to_html(limit=CAPTION_LIMIT), blocks=card.to_blocks(),
+            message_thread_id=int(topic_id) if topic_id else None,
+            media=("document", filename, await asyncio.to_thread(filepath.read_bytes)),
+            timeout=120,
+        )
+        if not sent:
+            raise RuntimeError("Telegram send failed")
+        parts_sent = 1
     else:
-        total_parts = math.ceil(file_size / max_chunk)
-        raw = filepath.read_bytes()
+        total_parts = math.ceil(file_size / TELEGRAM_MAX_PART)
         for i in range(total_parts):
-            chunk = raw[i * max_chunk : (i + 1) * max_chunk]
+            chunk = _read_part(filepath, i * TELEGRAM_MAX_PART, TELEGRAM_MAX_PART)
             part_name = f"{filename}.part{i + 1}of{total_parts}"
-            async with httpx.AsyncClient(timeout=120) as client:
+            async with httpx.AsyncClient(**tg_http.client_kwargs(120)) as client:
                 data = {
                     "chat_id": chat_id,
                     "caption": f"Part {i + 1}/{total_parts} — {filename}" if total_parts > 1 else filename,
@@ -443,7 +479,7 @@ async def send_backup_to_telegram(
                 if topic_id:
                     data["message_thread_id"] = str(topic_id)
                 resp = await client.post(
-                    f"https://api.telegram.org/bot{bot_token}/sendDocument",
+                    send_document,
                     data=data,
                     files={"document": (part_name, chunk)},
                 )
@@ -455,8 +491,30 @@ async def send_backup_to_telegram(
     return {"filename": filename, "parts_sent": parts_sent, "size_bytes": file_size}
 
 
-def save_uploaded_file(filename: str, content: bytes) -> dict:
-    """Save an uploaded backup file. Returns file info."""
+def backup_card(filename: str, size_bytes: int) -> Card:
+    """Что за бэкап и сколько весит; файл — документом в самой карточке."""
+    kind = "config" if filename.endswith(".json") else "database"
+    size = f"{size_bytes / 1024 ** 2:.1f} MB" if size_bytes >= 1024 ** 2 else f"{max(size_bytes // 1024, 1)} KB"
+    card = Card(tr("notify.backup.ready"), emoji="💾")
+    card.lead(b(tr(f"notify.backup.type.{kind}")), size)
+    card.fields([(tr("notify.backup.field.file"), code(filename))])
+    card.media("document")
+    return card.stamp()
+
+
+def _read_part(path: Path, offset: int, size: int) -> bytes:
+    with open(path, "rb") as f:
+        f.seek(offset)
+        return f.read(size)
+
+
+async def save_uploaded_file(filename: str, source, max_bytes: int) -> dict:
+    """Save an uploaded backup file. Returns file info.
+
+    ``source`` — файловый объект загрузки (Starlette уже сложил тело во
+    временный файл); копируем на диск кусками в отдельном потоке, лимит
+    проверяем по ходу.
+    """
     import re
     ensure_backup_dir()
 
@@ -468,10 +526,24 @@ def save_uploaded_file(filename: str, content: bytes) -> dict:
     if filepath.exists():
         raise FileExistsError(f"File already exists: {safe_name}")
 
-    filepath.write_bytes(content)
+    def _copy() -> int:
+        written = 0
+        with open(filepath, "wb") as dst:
+            while chunk := source.read(_CHUNK_BYTES):
+                written += len(chunk)
+                if written > max_bytes:
+                    raise BackupTooLarge(max_bytes)
+                dst.write(chunk)
+        return written
+
+    try:
+        size_bytes = await asyncio.to_thread(_copy)
+    except BaseException:
+        filepath.unlink(missing_ok=True)
+        raise
     return {
         "filename": safe_name,
-        "size_bytes": len(content),
+        "size_bytes": size_bytes,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -482,19 +554,29 @@ _last_auto_backup_ts: Optional[datetime] = None
 _last_deadman_alert_date: Optional[str] = None
 
 
-async def _notify_backup_failed(title: str, body: str, group_key: str = "backup_failed") -> None:
+def _failure_card(title_key: str, exc: BaseException) -> Card:
+    """Бэкап упал: что именно и текст ошибки — моноширинным, его копируют в поиск."""
+    card = Card(tr(title_key), emoji="🛑")
+    card.section(tr("notify.backup.error"))
+    card.code(str(exc)[:1500])
+    return card.stamp()
+
+
+async def _notify_backup_failed(card: Card, group_key: str = "backup_failed") -> None:
     """Send a critical alert to admins (in-app + Telegram 'errors' topic)."""
     try:
         from web.backend.core.notification_service import create_notification
         await create_notification(
-            title=title,
-            body=body,
+            title=card.title_text(),
+            body=card.body_text(),
+            telegram_card=card,
             type="alert",
             severity="critical",
             channels=["in_app", "telegram"],
             topic_type="errors",
             source="backup",
             group_key=group_key,
+            link="/backups",
         )
     except Exception as exc:
         logger.warning("Failed to send backup alert: %s", exc)
@@ -538,16 +620,13 @@ async def _check_deadman() -> None:
         return  # backup fresh enough
 
     _last_deadman_alert_date = today
-    if last is None:
-        age = "успешных бэкапов не найдено"
-    else:
-        hrs = int((now - last).total_seconds() // 3600)
-        age = f"последний успешный бэкап был ~{hrs} ч назад"
-    await _notify_backup_failed(
-        title="Давно не было бэкапа",
-        body=f"Порог — {hours} ч, но {age}. Проверьте авто-бэкап.",
-        group_key="backup_deadman",
-    )
+    card = Card(tr("notify.backup.deadman.title"), emoji="⏰")
+    card.fields([
+        (tr("notify.backup.deadman.threshold"), tr("notify.backup.deadman.threshold_value", hours=hours)),
+        (tr("notify.backup.deadman.last"), when(last, "r") if last else b(tr("notify.backup.deadman.never"))),
+    ])
+    card.text(italic(tr("notify.backup.deadman.hint")))
+    await _notify_backup_failed(card.stamp(), group_key="backup_deadman")
 
 
 async def _log_and_maybe_send(filename: str, backup_type: str, size_bytes: int, send_tg: bool) -> None:
@@ -557,6 +636,7 @@ async def _log_and_maybe_send(filename: str, backup_type: str, size_bytes: int, 
 
         class _SchedulerAdmin:
             id = None
+            account_id = None
             username = "scheduler"
             telegram_id = 0
 
@@ -570,42 +650,82 @@ async def _log_and_maybe_send(filename: str, backup_type: str, size_bytes: int, 
     except Exception as exc:
         logger.debug("Scheduled backup log failed: %s", exc)
 
+    # Хранилище независимо от Telegram: файл уезжает с сервера, даже если
+    # отправка в чат выключена или упала.
+    try:
+        from web.backend.core.backup_s3 import upload_if_enabled
+
+        await upload_if_enabled(filename)
+    except Exception as exc:  # noqa: BLE001 — выгрузка не должна валить бэкап
+        logger.warning("Scheduled backup S3 upload failed: %s", exc)
+
     if not send_tg:
         return
     try:
-        from web.backend.core.config import get_web_settings
-        settings = get_web_settings()
-        chat_id = settings.notifications_chat_id
+        chat_id, topic_id = resolve_backup_tg_destination()
         if not chat_id:
             logger.warning("Scheduled backup: Telegram enabled but notifications_chat_id not set")
             return
-        topic_id = None
-        topic_raw = settings.get_topic_for("service")
-        if topic_raw:
-            try:
-                topic_id = int(topic_raw)
-            except (TypeError, ValueError):
-                topic_id = None
-        await send_backup_to_telegram(filename=filename, chat_id=str(chat_id), topic_id=topic_id)
+        await send_backup_to_telegram(filename=filename, chat_id=chat_id, topic_id=topic_id)
         logger.info("Scheduled backup %s sent to Telegram", filename)
     except Exception as exc:
         logger.warning("Scheduled backup Telegram send failed: %s", exc)
+
+
+def resolve_backup_tg_destination() -> tuple:
+    """Куда слать бэкап в Telegram: (chat_id | None, topic_id | None).
+
+    Настройки заданные через UI живут в БД (bot_config), env — фолбэк.
+    Раньше web-backend читал ТОЛЬКО env: notifications_chat_id, сохранённый
+    из UI, игнорировался — и отправка бэкапа падала NO_CHAT_ID, хотя
+    обычные уведомления (их шлёт бот, читающий БД) в тот же чат доходили.
+    """
+    from shared.notification_config import (
+        resolve_notification_topic,
+        resolve_notifications_chat_id,
+        resolve_topic_override,
+    )
+    from web.backend.core.config import get_web_settings
+
+    settings = get_web_settings()
+    chat_id = resolve_notifications_chat_id(settings.notifications_chat_id)
+    # Свой топик бэкапов (UI или NOTIFICATIONS_TOPIC_BACKUPS) главнее всего:
+    # файлы дампов удобно держать отдельно от сервисного шума. Не задан —
+    # прежняя цепочка сервисного топика: свой из БД → общий из БД → env.
+    # Раньше общий топик, заданный через UI, здесь терялся — бэкап уходил
+    # в корень чата, хотя уведомления шли в топик.
+    topic_raw = resolve_topic_override("backups", settings.notifications_topic_backups)
+    if topic_raw is None:
+        topic_raw = resolve_notification_topic(
+            "service",
+            type_fallback=settings.get_topic_for("service"),
+            general_fallback=settings.notifications_topic_id,
+        )
+    topic_id = None
+    if topic_raw:
+        try:
+            topic_id = int(topic_raw)
+        except (TypeError, ValueError):
+            topic_id = None
+    return (str(chat_id) if chat_id else None), topic_id
 
 
 async def _run_auto_backup_if_due() -> None:
     """Create a DB (and optionally config) backup when the schedule is due.
 
     Two modes, config-driven:
-    - daily:    once a day at backup_auto_time (HH:MM UTC).
+    - daily:    once a day at backup_auto_time (HH:MM in the display time zone).
     - interval: first at backup_auto_time, then every backup_auto_interval_hours.
     """
     global _last_auto_backup_ts
+    from shared import timefmt
     from shared.config_service import config_service
 
     if not config_service.get("backup_auto_enabled", False):
         return
 
-    now = datetime.now(timezone.utc)
+    # Время бэкапа задаётся в зоне отображения, как и всё время в панели
+    now = timefmt.now()
     current_time = now.strftime("%H:%M")
     schedule_time = str(config_service.get("backup_auto_time", "03:00") or "03:00")
     interval_hours = int(config_service.get("backup_auto_interval_hours", 0) or 0)
@@ -620,7 +740,7 @@ async def _run_auto_backup_if_due() -> None:
     else:
         # Daily mode: once per day at schedule_time
         if _last_auto_backup_ts is not None and \
-                _last_auto_backup_ts.strftime("%Y-%m-%d") == now.strftime("%Y-%m-%d"):
+                timefmt.to_display(_last_auto_backup_ts).date() == now.date():
             return
         if current_time != schedule_time:
             return
@@ -641,8 +761,8 @@ async def _run_auto_backup_if_due() -> None:
     try:
         result = await create_database_backup(database_url)
     except Exception as exc:
-        logger.error("Scheduled DB backup failed: %s", exc)
-        await _notify_backup_failed("Бэкап БД не выполнен", f"Автоматический бэкап БД упал: {exc}")
+        logger.error("Scheduled DB backup failed: %s", exc, exc_info=True)
+        await _notify_backup_failed(_failure_card("notify.backup.db_failed", exc))
         return
     logger.info("Scheduled DB backup created: %s (%s bytes)", result["filename"], result["size_bytes"])
     await _log_and_maybe_send(result["filename"], "database", result["size_bytes"], send_tg)
@@ -655,7 +775,7 @@ async def _run_auto_backup_if_due() -> None:
             await _log_and_maybe_send(cfg["filename"], "config", cfg["size_bytes"], send_tg)
         except Exception as exc:
             logger.warning("Scheduled config backup failed: %s", exc)
-            await _notify_backup_failed("Бэкап конфига не выполнен", f"Автоматический бэкап конфига упал: {exc}")
+            await _notify_backup_failed(_failure_card("notify.backup.config_failed", exc))
 
     # Rotate old backups
     try:

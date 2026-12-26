@@ -37,13 +37,38 @@ class ViolationBase(BaseModel):
     detected_at: datetime
 
 
+class ViolationRecap(BaseModel):
+    """Рецидив: сколько раз человек попадался за окно.
+
+    Аннулированные отдельным числом — администратор должен видеть и общее
+    количество срабатываний, и сколько из них признано ошибкой детектора.
+    """
+    total: int = 0
+    annulled: int = 0
+    days: int = 30
+    last_at: Optional[datetime] = None
+
+
+class ViolationHistoryItem(BaseModel):
+    """Строка истории нарушений — чтобы разговор шёл по датам, а не по памяти."""
+    id: int
+    detected_at: datetime
+    score: float = 0.0
+    recommended_action: str = "no_action"
+    action_taken: Optional[str] = None
+    reason: Optional[str] = None
+
+
 class ViolationListItem(ViolationBase):
     """Элемент списка нарушений."""
     severity: ViolationSeverity = ViolationSeverity.LOW
     action_taken: Optional[str] = None
+    # notified — админам ушло оповещение о нарушении; предупреждение клиенту — client_notified_at
     notified: bool = False
+    client_notified_at: Optional[datetime] = None
     reasons: List[str] = []
     admin_comment: Optional[str] = None
+    recap: Optional[ViolationRecap] = None
 
     @staticmethod
     def get_severity(score: float) -> ViolationSeverity:
@@ -72,9 +97,16 @@ class ViolationDetail(ViolationBase):
     action_taken_at: Optional[datetime] = None
     action_taken_by: Optional[int] = None
     notified_at: Optional[datetime] = None
+    client_notified_at: Optional[datetime] = None
     raw_data: Optional[Dict[str, Any]] = None
     hwid_matched_users: Optional[List[Dict[str, Any]]] = None
     admin_comment: Optional[str] = None
+    # Откуда взялся скор, когда анализаторы подключений в нём не участвовали:
+    # "torrent" — детект торрент-трафика, "external" — прочие источники
+    # (расход трафика и подобное). Пусто — обычный разбор по анализаторам.
+    score_source: Optional[str] = None
+    recap: Optional[ViolationRecap] = None
+    history: List[ViolationHistoryItem] = []
 
 
 class ViolationListResponse(BaseModel):
@@ -227,3 +259,55 @@ class WhitelistListResponse(BaseModel):
     """Ответ списка whitelist."""
     items: List[WhitelistItem]
     total: int
+
+
+class ThrottleAddRequest(BaseModel):
+    """Запрос на ограничение скорости пользователю («мягкая блокировка»)."""
+    user_uuid: str
+    rate_kbit: Optional[int] = Field(
+        None, ge=0, le=1_000_000,
+        description=(
+            "Скорость в кбит/с. Не указана — берётся throttle_default_kbit. "
+            "0 — без лимита: персональное ограничение снимается."
+        ),
+    )
+    reason: Optional[str] = Field(None, max_length=1000)
+    expires_in_hours: Optional[int] = Field(
+        None, ge=1, le=8760,
+        description="Через сколько часов снять. None = бессрочно, до ручного снятия.",
+    )
+
+    @field_validator('user_uuid')
+    @classmethod
+    def validate_uuid(cls, v: str) -> str:
+        uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.I)
+        if not uuid_re.match(v.strip()):
+            raise ValueError('Invalid UUID format')
+        return v.strip()
+
+    @field_validator('rate_kbit')
+    @classmethod
+    def validate_rate(cls, v: Optional[int]) -> Optional[int]:
+        # Меньше 64 кбит/с соединение не живёт вовсе — это уже не урезание
+        if v is not None and 0 < v < 64:
+            raise ValueError('rate_kbit must be 0 (no limit) or at least 64')
+        return v
+
+
+class ThrottleItem(BaseModel):
+    """Действующее ограничение скорости."""
+    user_uuid: str
+    username: Optional[str] = None
+    rate_kbit: int
+    reason: Optional[str] = None
+    created_by_username: Optional[str] = None
+    created_at: datetime
+    until: Optional[datetime] = None
+
+
+class ThrottleListResponse(BaseModel):
+    """Ответ списка ограничений."""
+    items: List[ThrottleItem]
+    total: int
+    #: Скорость по умолчанию из настроек — окно подставляет её; 0 — без лимита
+    default_rate_kbit: int = 0

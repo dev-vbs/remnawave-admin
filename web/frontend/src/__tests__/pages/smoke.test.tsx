@@ -5,7 +5,7 @@
  * can mount without a running backend.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render } from '@testing-library/react'
+import { render, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { usePermissionStore } from '@/store/permissionStore'
@@ -149,31 +149,6 @@ vi.mock('sonner', () => ({
   Toaster: () => null,
 }))
 
-// Mock Leaflet CSS import
-vi.mock('leaflet/dist/leaflet.css', () => ({}))
-
-// Mock Leaflet (used by Analytics page)
-vi.mock('leaflet', () => ({
-  default: {
-    map: vi.fn(),
-    tileLayer: vi.fn(),
-    marker: vi.fn(),
-    Icon: { Default: { mergeOptions: vi.fn() } },
-    icon: vi.fn(() => ({})),
-  },
-  Icon: { Default: { mergeOptions: vi.fn() } },
-  icon: vi.fn(() => ({})),
-}))
-
-vi.mock('react-leaflet', () => ({
-  MapContainer: ({ children }: { children: React.ReactNode }) => <div data-testid="map">{children}</div>,
-  TileLayer: () => <div />,
-  Marker: () => <div />,
-  Popup: () => <div />,
-  CircleMarker: () => <div />,
-  useMap: vi.fn(() => ({ setView: vi.fn(), invalidateSize: vi.fn() })),
-}))
-
 // Mock Recharts (used by Dashboard and Analytics)
 vi.mock('recharts', () => ({
   ResponsiveContainer: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
@@ -207,6 +182,14 @@ function createTestQueryClient() {
       mutations: { retry: false },
     },
   })
+}
+
+/** Параметры запроса списка нарушений, если он уже ушёл. */
+function violationListParams(client: { get: (...args: never[]) => unknown }) {
+  const call = vi.mocked(client.get).mock.calls.find(([url]) => url === '/violations') as
+    | [string, { params?: Record<string, unknown> }]
+    | undefined
+  return call?.[1]?.params
 }
 
 function renderPage(ui: React.ReactElement, { route = '/' } = {}) {
@@ -287,16 +270,51 @@ describe('Page smoke tests', () => {
     expect(container).toBeTruthy()
   })
 
-  it('Hosts renders without errors', async () => {
-    const Hosts = (await import('@/pages/Hosts')).default
-    const { container } = renderPage(<Hosts />)
+  it('Servers renders without errors', async () => {
+    const Servers = (await import('@/pages/Servers')).default
+    const { container } = renderPage(<Servers />)
     expect(container).toBeTruthy()
+  })
+
+  it('Nodes и Fleet встраиваются во вкладки без своего заголовка', async () => {
+    const Nodes = (await import('@/pages/Nodes')).default
+    const Fleet = (await import('@/pages/Fleet')).default
+    const nodes = renderPage(<Nodes embedded />)
+    expect(nodes.container.querySelector('.page-header-title')).toBeNull()
+    const fleet = renderPage(<Fleet embedded tab="monitoring" />)
+    expect(fleet.container.querySelector('.page-header-title')).toBeNull()
+  })
+
+  it('Хосты и сквады встраиваются во вкладки «Ресурсов» без своего заголовка', async () => {
+    const { HostsPanel } = await import('@/components/hosts/HostsPanel')
+    const { SquadsPanel } = await import('@/components/squads/SquadsPanel')
+    const hosts = renderPage(<HostsPanel />)
+    expect(hosts.container.querySelector('.page-header-title')).toBeNull()
+    const squads = renderPage(<SquadsPanel />)
+    expect(squads.container.querySelector('.page-header-title')).toBeNull()
   })
 
   it('Violations renders without errors', async () => {
     const Violations = (await import('@/pages/Violations')).default
     const { container } = renderPage(<Violations />)
     expect(container).toBeTruthy()
+  })
+
+  // «Все» — значит все: без аннулированных вкладка ничем не отличалась от «Ожидают»
+  it('Violations: «Все» по умолчанию просит и аннулированные', async () => {
+    const client = (await import('@/api/client')).default
+    const Violations = (await import('@/pages/Violations')).default
+    renderPage(<Violations />, { route: '/violations' })
+    await waitFor(() => expect(violationListParams(client)).toBeDefined())
+    expect(violationListParams(client)?.include_annulled).toBe(true)
+  })
+
+  it('Violations: annulled=0 скрывает аннулированные', async () => {
+    const client = (await import('@/api/client')).default
+    const Violations = (await import('@/pages/Violations')).default
+    renderPage(<Violations />, { route: '/violations?annulled=0' })
+    await waitFor(() => expect(violationListParams(client)).toBeDefined())
+    expect(violationListParams(client)?.include_annulled).toBeUndefined()
   })
 
   it('Settings renders without errors', async () => {

@@ -1,4 +1,5 @@
 """Users API endpoints."""
+import asyncio
 import json
 import logging
 import sys
@@ -10,13 +11,12 @@ from fastapi import APIRouter, Depends, Query, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from web.backend.core.errors import api_error, E, ErrorCode
-from shared.db_schema import USERS_TABLE
+from shared.db_schema import USERS_TABLE, TRAFFIC_HISTORY_RETENTION_HOURS
 from shared.db_query import select_sql, update_sql
 from shared.admin_quota import (
     apply_user_delete_quotas,
     apply_user_reassign_quotas,
     apply_user_reset_traffic_quotas,
-    apply_users_delete_quotas_batch,
     apply_users_reassign_quotas_batch,
     apply_users_reset_traffic_quotas_batch,
     fetch_user_quota_data,
@@ -26,11 +26,17 @@ from shared.admin_quota import (
 # Add src to path for importing bot services
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent))
 
-from web.backend.api.deps import get_current_admin, require_permission, require_quota, AdminUser, get_client_ip
+from web.backend.api.deps import (  # noqa: F401  get_current_admin — точка патча в тестах
+    require_permission,
+    require_quota,
+    AdminUser,
+    get_client_ip,
+    get_current_admin,
+)
 from web.backend.core.api_helper import fetch_users_from_api
-from web.backend.core.audit import write_audit_log
+from web.backend.core.audit import audit_changes, write_audit_log
 from web.backend.core.admin_accounts import get_admin_account_by_id
-from web.backend.core.rbac import get_visible_user_uuids, get_scope
+from web.backend.core.rbac import check_access, get_visible_user_uuids, get_scope
 from web.backend.core.webhook_security import fire_event
 from web.backend.schemas.user import UserListItem, UserDetail, UserCreate, UserUpdate, HwidDevice
 from web.backend.schemas.common import PaginatedResponse, SuccessResponse
@@ -47,6 +53,44 @@ async def _ensure_user_visible(admin: AdminUser, user_uuid: str) -> None:
     visible = await get_visible_user_uuids(admin)
     if visible is not None and user_uuid.lower() not in visible:
         raise api_error(403, E.FORBIDDEN)
+
+
+async def _resolve_user_key(user_uuid: str) -> str | int:
+    """Resolve a local user uuid to the identifier the Panel API expects.
+
+    v3 panels identify users by numeric id (stored in users.id); v2 by the
+    user's uuid. Falls back to the local uuid when no panel id is known.
+    """
+    from shared.data_access import resolve_panel_user_id
+    return await resolve_panel_user_id(user_uuid)
+
+
+async def _resolve_visible_user_uuid(payload: dict) -> str | None:
+    """Локальный uuid юзера из панельного payload для проверки видимости."""
+    from shared.data_access import resolve_local_user_uuid
+    return await resolve_local_user_uuid(payload)
+
+
+async def _lookup_user_by_email(email: str) -> dict:
+    """Lookup a single user by email via the v3 users/stream endpoint."""
+    from shared.api_client import api_client
+    result = await api_client.get_users_stream(email=email, size=1)
+    payload = result.get("response", result) if isinstance(result, dict) else result
+    users = payload.get("users", []) if isinstance(payload, dict) else []
+    return {"response": users[0]} if users else {}
+
+
+async def _lookup_user_by_telegram_id(query: str) -> dict:
+    """Lookup a user by Telegram ID in the synced local table.
+
+    В Panel API поиска по telegram_id нет — берём из локальной таблицы,
+    которая синхронизируется вместе с остальными полями пользователя.
+    """
+    from shared.database import db_service
+    if not db_service.is_connected:
+        return {}
+    user = await db_service.get_user_by_telegram_id(int(query))
+    return {"response": user} if user else {}
 
 
 def _extract_panel_error(exc: Exception) -> Optional[str]:
@@ -221,6 +265,50 @@ def _validate_user_update_input(data) -> None:
         raise api_error(400, E.DESCRIPTION_TOO_LONG)
 
 
+def _detail_from_panel(user: dict, user_uuid: str) -> UserDetail:
+    """Собрать ответ об одном пользователе по данным панели.
+
+    Панель 3.0.0+ идентифицирует пользователя числовым id и uuid в ответе не
+    присылает вовсе. Схема ответа без него не собирается — и на успешно
+    созданного пользователя (панель ответила 201) оператор получал
+    «внутреннюю ошибку сервера». Локальный uuid к этому моменту уже известен,
+    его и подставляем.
+    """
+    payload = _ensure_snake_case(user)
+    if not payload.get("uuid"):
+        payload["uuid"] = str(user_uuid or "")
+    return UserDetail(**payload)
+
+
+def _internal_squad_uuids(value) -> list:
+    """UUID внутренних сквадов из raw_data панели — там список объектов
+    ``{uuid, name}`` или строк-uuid; наружу отдаём только uuid в нижнем регистре."""
+    if not isinstance(value, list):
+        return []
+    result = []
+    for item in value:
+        uid = item.get('uuid') if isinstance(item, dict) else item
+        if uid:
+            result.append(str(uid).lower())
+    return result
+
+
+def _internal_squad_sort_key(user: dict) -> str:
+    """Ключ сортировки по внутренним сквадам: имена (или uuid) через запятую без
+    регистра — то же, что string_agg в SQL-пути; без сквадов — пустая строка."""
+    value = user.get('active_internal_squads')
+    if value is None:
+        value = user.get('activeInternalSquads')
+    if not isinstance(value, list):
+        return ''
+    names = []
+    for item in value:
+        name = (item.get('name') or item.get('uuid')) if isinstance(item, dict) else item
+        if name:
+            names.append(str(name).lower())
+    return ','.join(sorted(names))
+
+
 def _ensure_snake_case(user: dict) -> dict:
     """Ensure user dict has snake_case keys for pydantic schemas."""
     result = dict(user)
@@ -312,7 +400,7 @@ def _filter_users_in_memory(
     expire_filter=None, online_filter=None, traffic_usage=None,
     sort_by="created_at", sort_order="desc", page=1, per_page=20,
     visible_uuids: Optional[Set[str]] = None,
-    external_squad_uuid=None, tag=None,
+    external_squad_uuid=None, tag=None, internal_squad_uuids=None,
 ) -> tuple:
     """In-memory filtering/sorting/pagination fallback for API path."""
     now = datetime.now(timezone.utc)
@@ -400,6 +488,14 @@ def _filter_users_in_memory(
         esq = str(external_squad_uuid).lower()
         users = [u for u in users if str(_get(u, 'external_squad_uuid', 'externalSquadUuid')).lower() == esq]
 
+    if internal_squad_uuids:
+        wanted = {str(s).lower() for s in internal_squad_uuids}
+        users = [
+            u for u in users
+            if wanted & set(_internal_squad_uuids(
+                _get(u, 'active_internal_squads', 'activeInternalSquads', default=None)))
+        ]
+
     if tag:
         users = [u for u in users if _get(u, 'tag') == tag]
 
@@ -411,6 +507,8 @@ def _filter_users_in_memory(
             val = u.get('traffic_limit_bytes')
             return val if val else float('inf')
         users.sort(key=_tlk, reverse=reverse)
+    elif sort_by == 'active_internal_squads':
+        users.sort(key=_internal_squad_sort_key, reverse=reverse)
     elif sort_by in ('online_at', 'expire_at'):
         def _dsk(u):
             val = _parse_dt(u.get(sort_by))
@@ -439,6 +537,7 @@ async def list_users(
     admin_id: Optional[int] = Query(None, description="Filter by creator admin ID (superadmin only)"),
     external_squad_uuid: Optional[str] = Query(None, description="Filter by external squad UUID"),
     tag: Optional[str] = Query(None, description="Filter by user tag"),
+    internal_squad_uuid: Optional[str] = Query(None, description="Filter by internal squad UUIDs, comma-separated (member of any)"),
     admin: AdminUser = Depends(require_permission("users", "view")),
 ):
     """List users with pagination and filtering."""
@@ -453,6 +552,10 @@ async def list_users(
 
         # Restrict admin_id filter to superadmin and unrestricted admins
         resolved_admin_id = admin_id if (admin.role == "superadmin" or getattr(admin, "unrestricted_user_access", False)) else None
+        # Внутренних сквадов у юзера несколько, фильтр тоже множественный: uuid через запятую
+        internal_squad_uuids = [
+            s.strip().lower() for s in (internal_squad_uuid or "").split(",") if s.strip()
+        ] or None
 
         # Primary path: SQL pagination in database
         try:
@@ -470,6 +573,7 @@ async def list_users(
                     admin_id=resolved_admin_id,
                     external_squad_uuid=external_squad_uuid,
                     tag=tag,
+                    internal_squad_uuids=internal_squad_uuids,
                 )
                 db_available = True
         except Exception as e:
@@ -490,10 +594,13 @@ async def list_users(
                 visible_uuids=visible_uuids,
                 external_squad_uuid=external_squad_uuid,
                 tag=tag,
+                internal_squad_uuids=internal_squad_uuids,
             )
 
         # Normalize to snake_case
         users = [_ensure_snake_case(u) for u in users]
+        for u in users:
+            u['active_internal_squads'] = _internal_squad_uuids(u.get('active_internal_squads'))
 
         # Enrich ONLY current page with hwid_device_count and raw_traffic
         user_uuids = [u.get('uuid') for u in users if u.get('uuid')]
@@ -691,20 +798,21 @@ async def resolve_user(
     if not query:
         raise HTTPException(status_code=400, detail="Query is required")
 
-    import re
 
     # Build ordered list of lookup methods to try
     lookups = []
-    if re.match(r'^[0-9a-f]{8}-[0-9a-f]{4}-', query, re.IGNORECASE):
-        lookups.append(("uuid", lambda: api_client.get_user_by_uuid(query)))
-    elif query.isdigit():
+    if query.isdigit():
         lookups.append(("id", lambda: api_client.get_user_by_id(int(query))))
+        # Telegram ID выглядит так же, как внутренний id панели, поэтому
+        # пробуем и его: у панели такого поиска нет, но синхронизированная
+        # локальная таблица знает telegram_id каждого пользователя.
+        lookups.append(("telegram_id", lambda: _lookup_user_by_telegram_id(query)))
+    elif "@" in query:
+        lookups.append(("email", lambda: _lookup_user_by_email(query)))
     else:
         # Could be username or short_uuid — try both
         lookups.append(("username", lambda: api_client.get_user_by_username(query)))
         lookups.append(("short_uuid", lambda: api_client.get_user_by_short_uuid(query)))
-        if "@" in query:
-            lookups.insert(0, ("email", lambda: api_client.get_users_by_email(query)))
 
     last_error = None
     for method_name, lookup_fn in lookups:
@@ -712,7 +820,9 @@ async def resolve_user(
             result = await lookup_fn()
             payload = result.get("response", result) if isinstance(result, dict) else result
             if payload:
-                resolved_uuid = payload.get("uuid") if isinstance(payload, dict) else None
+                # v2 payload несёт uuid, панель v3 — числовой id. Резолвим
+                # локальный uuid, чтобы видимость (scope) проверялась и в v3.
+                resolved_uuid = await _resolve_visible_user_uuid(payload)
                 if resolved_uuid:
                     await _ensure_user_visible(admin, resolved_uuid)
                 return _ensure_snake_case(payload) if isinstance(payload, dict) else payload
@@ -720,33 +830,45 @@ async def resolve_user(
             last_error = e
             logger.debug("Resolve by %s failed for '%s': %s", method_name, query, e)
 
-    # Fallback: search local DB (description, notes, etc.)
+    # Fallback: search local DB (uuid, description, notes, etc.)
     try:
         from shared.database import db_service
         if db_service.is_connected:
             async with db_service.acquire() as conn:
+                # uuid сравниваем как текст: с типизированным параметром asyncpg
+                # падал на любом запросе не в форме uuid («invalid UUID»), и весь
+                # фолбэк — описание, заметка, Telegram ID — молча не работал.
                 row = await conn.fetchrow(
                     """
-                    SELECT uuid, username FROM users
-                    WHERE LOWER(raw_data->>'description') LIKE $1
-                       OR LOWER(raw_data->>'note') LIKE $1
+                    SELECT uuid, username, short_uuid FROM users
+                    WHERE uuid::text = $1
+                       OR telegram_id::text = $3
+                       OR LOWER(COALESCE(description, raw_data->>'description', '')) LIKE $2
+                       OR LOWER(raw_data->>'note') LIKE $2
                     LIMIT 1
                     """,
+                    query.lower(),
                     f"%{query.lower()}%",
+                    query,
                 )
                 if row:
                     await _ensure_user_visible(admin, str(row["uuid"]))
-                    # Found in local DB — fetch full data from Panel
-                    try:
-                        result = await api_client.get_user_by_uuid(str(row["uuid"]))
-                        payload = result.get("response", result) if isinstance(result, dict) else result
-                        if payload:
-                            return payload
-                    except Exception:
-                        return {"uuid": str(row["uuid"]), "username": row["username"]}
+                    # Panel v3 can no longer look users up by uuid; the local
+                    # synced row carries the data the panel used to return.
+                    return {
+                        "uuid": str(row["uuid"]),
+                        "username": row["username"],
+                        "shortUuid": row["short_uuid"],
+                    }
     except Exception as e:
         logger.debug("Resolve local DB search failed for '%s': %s", query, e)
 
+    if last_error is not None:
+        # Все способы поиска упали с ошибкой: «не найден» здесь может означать
+        # «панель недоступна», а причина до сих пор оседала только в debug.
+        logger.warning(
+            "Resolve '%s' failed on every lookup, last error: %s", query, last_error
+        )
     raise api_error(404, E.USER_NOT_FOUND, "User not found")
 
 
@@ -770,8 +892,13 @@ async def get_user(
         if not user_data:
             try:
                 from shared.api_client import api_client
-                resp = await api_client.get_user_by_uuid(user_uuid)
+                resp = await api_client.get_user_by_id(await _resolve_user_key(user_uuid))
                 user_data = resp.get('response', resp) if isinstance(resp, dict) else resp
+                # Панель 3.x отвечает без uuid, а он обязателен в UserDetail —
+                # подставляем локальный из маршрута, иначе вместо карточки
+                # прилетит 500 на валидации ответа.
+                if isinstance(user_data, dict) and not user_data.get('uuid'):
+                    user_data['uuid'] = user_uuid
             except ImportError:
                 raise api_error(503, E.API_SERVICE_UNAVAILABLE)
 
@@ -900,7 +1027,8 @@ async def create_user(
                 trojan_password=data.trojan_password,
                 vless_uuid=data.vless_uuid,
                 ss_password=data.ss_password,
-                uuid=data.uuid,
+                # uuid панели не передаём: с 3.0.0 идентификатор выдаёт сама
+                # панель, задать свой при создании больше нельзя.
                 created_at=data.created_at.isoformat() if data.created_at else None,
                 last_traffic_reset_at=data.last_traffic_reset_at.isoformat() if data.last_traffic_reset_at else None,
             )
@@ -918,7 +1046,9 @@ async def create_user(
             if not await increment_usage_counter(admin.account_id, "users_created"):
                 # Roll back the user we just created to keep counters honest
                 try:
-                    await api_client.delete_user(user.get("uuid", ""))
+                    panel_id = user.get("id") or user.get("uuid", "")
+                    if panel_id:
+                        await api_client.delete_user(panel_id)
                 except Exception:
                     pass
                 raise api_error(409, E.USERS_QUOTA_EXCEEDED,
@@ -934,7 +1064,9 @@ async def create_user(
                     admin.account_id, "traffic_used_bytes", data.traffic_limit_bytes
                 ):
                     try:
-                        await api_client.delete_user(user.get("uuid", ""))
+                        panel_id = user.get("id") or user.get("uuid", "")
+                        if panel_id:
+                            await api_client.delete_user(panel_id)
                     except Exception:
                         pass
                     raise api_error(
@@ -942,21 +1074,55 @@ async def create_user(
                         "Traffic limit exceeds your quota. Please delete some users or contact your administrator."
                     )
 
-        # Persist full user data from Panel API response to local DB
+        # Persist full user data from Panel API response to local DB.
+        #
+        # created_by_admin_id — не украшение: по нему строится видимость
+        # (shared.rbac.get_visible_user_uuids). Если владелец не записан,
+        # создатель не увидит юзера в своём списке, хотя квота уже
+        # списалась и API ответил 201. Поэтому все осечки здесь логируются
+        # как ошибка, а не шёпотом в debug: молчащий сбой этой строки
+        # выглядит для оператора как «пользователь пропал».
+        # Панель 3.0.0+ отвечает без uuid — там идентификатор числовой, а
+        # локальный uuid появляется только после upsert'а, поэтому владельца
+        # проставляем уже по нему.
         user_uuid = user.get('uuid', '') if isinstance(user, dict) else ''
-        if user_uuid:
+        panel_id = user.get('id') if isinstance(user, dict) else None
+        if user_uuid or panel_id is not None:
             try:
                 from shared.database import db_service
-                if db_service.is_connected:
+                if not db_service.is_connected:
+                    logger.error(
+                        "User %s created without owner: local DB is not connected. "
+                        "Creator %s will not see it until the next sync.",
+                        user_uuid or panel_id, admin.username,
+                    )
+                else:
                     await db_service.upsert_user(user)
-                    if admin.account_id is not None:
+                    if not user_uuid and panel_id is not None:
+                        user_uuid = await db_service.get_user_uuid_by_panel_id(int(panel_id)) or ''
+                        if not user_uuid:
+                            logger.error(
+                                "User id=%s created without owner: local row not found after "
+                                "upsert. Creator %s will not see it until the next sync.",
+                                panel_id, admin.username,
+                            )
+                    if user_uuid and admin.account_id is not None:
                         async with db_service.acquire() as conn:
-                            await conn.execute(
+                            result = await conn.execute(
                                 "UPDATE users SET created_by_admin_id = $1 WHERE uuid = $2",
                                 admin.account_id, user_uuid,
                             )
+                        if isinstance(result, str) and result.rsplit(" ", 1)[-1] == "0":
+                            logger.error(
+                                "User %s has no owner row after upsert — creator %s (id=%s) "
+                                "will not see it in the users list.",
+                                user_uuid, admin.username, admin.account_id,
+                            )
             except Exception as e:
-                logger.debug("Failed to persist user data: %s", e)
+                logger.error(
+                    "Failed to persist user %s (creator %s): %s",
+                    user_uuid, admin.username, e, exc_info=True,
+                )
 
         # Audit
         await write_audit_log(
@@ -977,8 +1143,17 @@ async def create_user(
             "expire_at": expire_at_str,
             "created_by": admin.username,
         })
+        from web.backend.core.automation_engine import engine as automation_engine
+        asyncio.create_task(automation_engine.handle_event("user.created", {
+            "user_uuid": str(user_uuid),
+            "uuid": str(user_uuid),
+            "username": data.username,
+            "email": data.email or "",
+            "telegram_id": data.telegram_id,
+            "created_by": admin.username,
+        }))
 
-        return UserDetail(**_ensure_snake_case(user))
+        return _detail_from_panel(user, user_uuid)
 
     except ImportError:
         raise api_error(503, E.API_SERVICE_UNAVAILABLE)
@@ -1042,10 +1217,12 @@ async def update_user(
         # a higher-access admin (e.g. superadmin) edits a user that was created
         # by a less-privileged admin.
         from shared.database import db_service
+        before = None
         if db_service.is_connected:
             try:
                 existing = await db_service.get_user_by_uuid(user_uuid)
                 if existing:
+                    before = existing
                     creator_admin_id = existing.get("createdByAdminId")
             except Exception:
                 logger.debug("Failed to fetch user for owner lookup user_uuid=%s", user_uuid)
@@ -1069,7 +1246,7 @@ async def update_user(
                     pass
                 if old_limit is None:
                     try:
-                        resp = await api_client.get_user_by_uuid(user_uuid)
+                        resp = await api_client.get_user_by_id(await _resolve_user_key(user_uuid))
                         user_data = resp.get('response', resp) if isinstance(resp, dict) else resp
                         old_limit = user_data.get('traffic_limit_bytes')
                         if old_limit is None:
@@ -1137,7 +1314,7 @@ async def update_user(
         for k, v in update_data.items():
             camel_data[snake_to_camel.get(k, k)] = v
         try:
-            resp = await api_client.update_user(user_uuid, **camel_data)
+            resp = await api_client.update_user(await _resolve_user_key(user_uuid), **camel_data)
         except Exception as panel_exc:
             code, msg = _classify_panel_error(panel_exc)
             logger.error("update_user(%s) panel error: %s [%s]", user_uuid, msg, code.value, exc_info=True)
@@ -1156,7 +1333,7 @@ async def update_user(
             action="user.update",
             resource="users",
             resource_id=str(user_uuid),
-            details=json.dumps({k: str(v) for k, v in update_data.items()}),
+            details=json.dumps({"changes": audit_changes(before, update_data)}, default=str),
             ip_address=get_client_ip(request),
         )
 
@@ -1167,7 +1344,7 @@ async def update_user(
             "updated_by": admin.username,
         })
 
-        return UserDetail(**_ensure_snake_case(user))
+        return _detail_from_panel(user, user_uuid)
 
     except ImportError:
         raise api_error(503, E.API_SERVICE_UNAVAILABLE)
@@ -1202,7 +1379,7 @@ async def delete_user(
                 traffic_limit = existing.get("trafficLimitBytes") or 0
 
         try:
-            await api_client.delete_user(user_uuid)
+            await api_client.delete_user(await _resolve_user_key(user_uuid))
         except Exception as panel_exc:
             code, msg = _classify_panel_error(panel_exc)
             logger.error("delete_user(%s) panel error: %s [%s]", user_uuid, msg, code.value, exc_info=True)
@@ -1257,7 +1434,7 @@ async def enable_user(
     try:
         from shared.api_client import api_client
 
-        await api_client.enable_user(user_uuid)
+        await api_client.enable_user(await _resolve_user_key(user_uuid))
 
         await write_audit_log(
             admin_id=admin.account_id, admin_username=admin.username,
@@ -1275,7 +1452,7 @@ async def enable_user(
 
     except ImportError:
         raise api_error(503, E.API_SERVICE_UNAVAILABLE)
-    except Exception as e:
+    except Exception:
         raise HTTPException(status_code=400, detail="Internal server error")
 
 
@@ -1290,7 +1467,7 @@ async def disable_user(
     try:
         from shared.api_client import api_client
 
-        await api_client.disable_user(user_uuid)
+        await api_client.disable_user(await _resolve_user_key(user_uuid))
 
         await write_audit_log(
             admin_id=admin.account_id, admin_username=admin.username,
@@ -1308,7 +1485,7 @@ async def disable_user(
 
     except ImportError:
         raise api_error(503, E.API_SERVICE_UNAVAILABLE)
-    except Exception as e:
+    except Exception:
         raise HTTPException(status_code=400, detail="Internal server error")
 
 
@@ -1326,7 +1503,7 @@ async def reset_user_traffic(
         # Fetch used_traffic_bytes BEFORE the reset
         creator_admin_id, _limit, used_bytes = await fetch_user_quota_data(user_uuid)
 
-        await api_client.reset_user_traffic(user_uuid)
+        await api_client.reset_user_traffic(await _resolve_user_key(user_uuid))
 
         # Apply quota counter changes via shared helper
         await apply_user_reset_traffic_quotas(creator_admin_id, used_bytes)
@@ -1341,7 +1518,7 @@ async def reset_user_traffic(
 
     except ImportError:
         raise api_error(503, E.API_SERVICE_UNAVAILABLE)
-    except Exception as e:
+    except Exception:
         raise HTTPException(status_code=400, detail="Internal server error")
 
 
@@ -1357,7 +1534,7 @@ async def revoke_user_subscription(
     try:
         from shared.api_client import api_client
 
-        await api_client.revoke_user_subscription(user_uuid, revoke_only_passwords=passwords_only)
+        await api_client.revoke_user_subscription(await _resolve_user_key(user_uuid), revoke_only_passwords=passwords_only)
 
         action = "user.revoke_passwords" if passwords_only else "user.revoke"
         await write_audit_log(
@@ -1371,7 +1548,7 @@ async def revoke_user_subscription(
 
     except ImportError:
         raise api_error(503, E.API_SERVICE_UNAVAILABLE)
-    except Exception as e:
+    except Exception:
         raise HTTPException(status_code=400, detail="Internal server error")
 
 
@@ -1389,7 +1566,7 @@ async def get_hwid_device_counts(
     async def _get_count(uuid: str) -> tuple:
         try:
             from shared.api_client import api_client
-            result = await api_client.get_user_hwid_devices(uuid)
+            result = await api_client.get_user_hwid_devices(await _resolve_user_key(uuid))
             response = result.get("response", result) if isinstance(result, dict) else result
             devices = response if isinstance(response, list) else response.get("devices", []) if isinstance(response, dict) else []
             return (uuid, len(devices))
@@ -1434,7 +1611,7 @@ async def get_user_traffic_stats(
         if not user_data:
             try:
                 from shared.api_client import api_client as _api
-                resp = await _api.get_user_by_uuid(user_uuid)
+                resp = await _api.get_user_by_id(await _resolve_user_key(user_uuid))
                 user_data = resp.get('response', resp) if isinstance(resp, dict) else resp
             except ImportError:
                 raise api_error(503, E.API_SERVICE_UNAVAILABLE)
@@ -1472,7 +1649,7 @@ async def get_user_traffic_stats(
         try:
             from shared.api_client import api_client
             result = await api_client.get_user_traffic_stats(
-                user_uuid, start=start_str, end=end_str, top_nodes_limit=50
+                await _resolve_user_key(user_uuid), start=start_str, end=end_str, top_nodes_limit=50
             )
             # Parse response - API returns { response: { topNodes: [...], series: [...], ... } }
             response = result.get('response', result) if isinstance(result, dict) else result
@@ -1509,6 +1686,74 @@ async def get_user_traffic_stats(
         raise api_error(500, E.INTERNAL_ERROR)
 
 
+@router.get("/{user_uuid}/traffic-hourly")
+async def get_user_traffic_hourly(
+    user_uuid: str,
+    hours: int = Query(24, ge=1, le=TRAFFIC_HISTORY_RETENTION_HOURS, description="How many last hours to return"),
+    admin: AdminUser = Depends(require_permission("users", "view")),
+):
+    """Почасовой трафик юзера за последние ``hours`` часов.
+
+    Считается по локальным дельтам синка (user_node_traffic_history):
+    панель по юзеру хранит только суточные суммы и почасовую разбивку
+    отдать не может. Отсюда и потолок глубины — ретеншн этой истории.
+    """
+    await _ensure_user_visible(admin, user_uuid)
+
+    now = datetime.now(timezone.utc)
+    # Текущий час включаем целиком, даже если он ещё не закончился
+    buckets = [
+        now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=offset)
+        for offset in range(hours - 1, -1, -1)
+    ]
+    by_bucket: dict[datetime, dict[str, int]] = {b: {} for b in buckets}
+    node_names: dict[str, str] = {}
+    node_totals: dict[str, int] = {}
+
+    try:
+        from shared.database import db_service
+        if db_service.is_connected:
+            rows = await db_service.get_user_traffic_hourly(user_uuid, buckets[0], now)
+            for row in rows:
+                bucket = row["bucket"]
+                if bucket.tzinfo is None:
+                    bucket = bucket.replace(tzinfo=timezone.utc)
+                slot = by_bucket.get(bucket)
+                if slot is None:
+                    continue
+                node_uuid = row["node_uuid"] or ""
+                node_bytes = int(row["bytes"] or 0)
+                slot[node_uuid] = slot.get(node_uuid, 0) + node_bytes
+                node_totals[node_uuid] = node_totals.get(node_uuid, 0) + node_bytes
+                # Ноду могли снять — FK на историю нет, имя тогда пустое
+                node_names[node_uuid] = row["node_name"] or node_uuid[:8]
+    except Exception as e:
+        logger.error("Error getting hourly traffic for %s: %s", user_uuid, e)
+        raise api_error(500, E.INTERNAL_ERROR)
+
+    points = [
+        {
+            "bucket": bucket.isoformat(),
+            "total_bytes": sum(by_bucket[bucket].values()),
+            "by_node": by_bucket[bucket],
+        }
+        for bucket in buckets
+    ]
+
+    return {
+        "hours": hours,
+        "retention_hours": TRAFFIC_HISTORY_RETENTION_HOURS,
+        "total_bytes": sum(p["total_bytes"] for p in points),
+        "peak_bytes": max((p["total_bytes"] for p in points), default=0),
+        # По убыванию трафика: фронт рисует поимённо первые серии, хвост сворачивает
+        "nodes": [
+            {"node_uuid": uuid, "node_name": node_names[uuid]}
+            for uuid, _ in sorted(node_totals.items(), key=lambda kv: kv[1], reverse=True)
+        ],
+        "points": points,
+    }
+
+
 @router.get("/{user_uuid}/ip-history")
 async def get_user_ip_history(
     user_uuid: str,
@@ -1532,7 +1777,14 @@ async def get_user_ip_history(
                     im.city,
                     im.asn_org,
                     COUNT(uc.id) as connections,
-                    MAX(uc.connected_at) as last_seen
+                    MAX(uc.connected_at) as last_seen,
+                    -- Инбаунд последнего подключения с этого адреса: у ноды с
+                    -- несколькими инбаундами иначе не видно, каким именно
+                    -- человек входил. Старые агенты тег не шлют — тогда NULL.
+                    (ARRAY_AGG(uc.device_info->>'inbound_tag'
+                               ORDER BY uc.connected_at DESC)
+                     FILTER (WHERE uc.device_info->>'inbound_tag' IS NOT NULL))[1]
+                        AS inbound_tag
                 FROM user_connections uc
                 LEFT JOIN ip_metadata im
                     ON SPLIT_PART(uc.ip_address::text, '/', 1) = TRIM(im.ip_address)
@@ -1551,6 +1803,7 @@ async def get_user_ip_history(
                     "country": r["country"] or "",
                     "city": r["city"] or "",
                     "asn_org": r["asn_org"] or "",
+                    "inbound_tag": r["inbound_tag"] or "",
                     "connections": r["connections"],
                     "last_seen": r["last_seen"].isoformat() if r["last_seen"] else None,
                 }
@@ -1571,7 +1824,7 @@ async def sync_user_hwid_devices(
     await _ensure_user_visible(admin, user_uuid)
     try:
         from shared.sync import sync_service
-        synced = await sync_service.sync_user_hwid_devices(user_uuid)
+        synced = await sync_service.sync_user_hwid_devices(await _resolve_user_key(user_uuid))
         return {"success": True, "synced": synced}
     except Exception as e:
         logger.error("Error syncing HWID devices for %s: %s", user_uuid, e)
@@ -1601,7 +1854,7 @@ async def get_user_deeplinks(
     if not user_data:
         try:
             from shared.api_client import api_client
-            resp = await api_client.get_user_by_uuid(user_uuid)
+            resp = await api_client.get_user_by_id(await _resolve_user_key(user_uuid))
             user_data = resp.get("response", resp) if isinstance(resp, dict) else resp
         except ImportError:
             raise api_error(503, E.API_SERVICE_UNAVAILABLE)
@@ -1624,12 +1877,40 @@ async def get_user_deeplinks(
     }
 
 
+_ua_analyzer = None
+
+
+def _ua_class(user_agent: Optional[str]) -> str:
+    """Класс UA устройства по правилам детектора нарушений.
+
+    Пользовательские regex из настроек (whitelist/blacklist) подхватываются
+    здесь же: раньше фронт классифицировал по своей копии списка, и добавленный
+    в настройках клиент всё равно светился «неизвестным».
+    """
+    global _ua_analyzer
+    from shared.analyzers.user_agent import UserAgentAnalyzer
+    from shared.config_service import config_service
+    if _ua_analyzer is None:
+        _ua_analyzer = UserAgentAnalyzer()
+    _ua_analyzer.set_extra_patterns(
+        config_service.get("violation_ua_whitelist_extra", []) or [],
+        config_service.get("violation_ua_blacklist_extra", []) or [],
+    )
+    return _ua_analyzer.classify(user_agent).value
+
+
 @router.get("/{user_uuid}/hwid-devices", response_model=List[HwidDevice])
 async def get_user_hwid_devices(
     user_uuid: str,
+    removed: bool = False,
     admin: AdminUser = Depends(require_permission("users", "view")),
 ):
-    """Get HWID devices for a user. Reads from local DB (synced via webhooks), API as fallback."""
+    """Get HWID devices for a user. Reads from local DB (synced via webhooks), API as fallback.
+
+    ``removed=true`` отдаёт отвязанные устройства — те, что были на аккаунте и
+    исчезли. В панели их уже нет, поэтому источник только локальный: ни фолбэка
+    на API, ни синка (он бы вернул пустоту и ничего не изменил).
+    """
     await _ensure_user_visible(admin, user_uuid)
     def _parse_devices(devices: list) -> List[HwidDevice]:
         items = []
@@ -1643,8 +1924,19 @@ async def get_user_hwid_devices(
                 user_agent=d.get("userAgent") or d.get("user_agent"),
                 created_at=d.get("createdAt") or d.get("created_at"),
                 updated_at=d.get("updatedAt") or d.get("updated_at"),
+                removed_at=d.get("removed_at"),
+                ua_class=_ua_class(d.get("userAgent") or d.get("user_agent")),
             ))
         return items
+
+    if removed:
+        try:
+            from shared.database import db_service
+            if db_service.is_connected:
+                return _parse_devices(await db_service.get_user_hwid_devices(user_uuid, removed=True))
+        except Exception as e:
+            logger.debug("DB removed-HWID fetch failed for %s: %s", user_uuid, e)
+        return []
 
     # Read from local DB first (kept up-to-date via sync + webhooks)
     try:
@@ -1659,7 +1951,7 @@ async def get_user_hwid_devices(
     # DB empty — trigger sync from Panel API (uses same logic as manual sync button)
     try:
         from shared.sync import sync_service
-        synced = await sync_service.sync_user_hwid_devices(user_uuid)
+        synced = await sync_service.sync_user_hwid_devices(await _resolve_user_key(user_uuid))
         if synced:
             from shared.database import db_service
             if db_service.is_connected:
@@ -1670,6 +1962,27 @@ async def get_user_hwid_devices(
         logger.debug("Sync HWID failed for %s: %s", user_uuid, e)
 
     return []
+
+
+@router.delete("/{user_uuid}/hwid-devices/removed")
+async def purge_removed_hwid_devices(
+    user_uuid: str,
+    hwid: Optional[str] = None,
+    admin: AdminUser = Depends(require_permission("users", "edit")),
+):
+    """Стереть отвязанные устройства (вкладка «Удалённые») совсем.
+
+    По ним детектор связывает аккаунты дальше, и нарушения приходят снова, даже
+    когда с клиентом разобрались и он удалил устройства. ``hwid`` — стереть одно,
+    без него — все отвязанные. Активные устройства и панель не трогаются.
+    Маршрут объявлен выше ``/{device_id}``: иначе «removed» ушло бы туда как HWID.
+    """
+    await _ensure_user_visible(admin, user_uuid)
+    from shared.database import db_service
+    if not db_service.is_connected:
+        raise api_error(503, E.DB_UNAVAILABLE)
+    deleted = await db_service.purge_removed_hwid_devices(user_uuid, hwid=hwid)
+    return {"success": True, "deleted": deleted}
 
 
 @router.delete("/{user_uuid}/hwid-devices/{device_id}")
@@ -1690,7 +2003,7 @@ async def delete_user_hwid_device(
 
         # Also delete from main API
         try:
-            await api_client.delete_user_hwid_device(user_uuid, device_id)
+            await api_client.delete_user_hwid_device(await _resolve_user_key(user_uuid), device_id)
         except Exception as e:
             logger.warning("Failed to delete HWID device %s from API for %s: %s", device_id, user_uuid, e)
 
@@ -1717,7 +2030,7 @@ async def delete_all_user_hwid_devices(
 
         # Also delete from main API
         try:
-            await api_client.delete_all_user_hwid_devices(user_uuid)
+            await api_client.delete_all_user_hwid_devices(await _resolve_user_key(user_uuid))
         except Exception as e:
             logger.warning("Failed to delete all HWID devices from API for %s: %s", user_uuid, e)
 
@@ -1750,7 +2063,7 @@ async def bulk_enable_users(
     success, failed, errors = 0, 0, []
     for uuid in body.uuids:
         try:
-            await api_client.enable_user(uuid)
+            await api_client.enable_user(await _resolve_user_key(uuid))
             success += 1
         except Exception as e:
             failed += 1
@@ -1759,7 +2072,7 @@ async def bulk_enable_users(
     await write_audit_log(
         admin_id=admin.account_id, admin_username=admin.username,
         action="user.bulk_enable", resource="users", resource_id="bulk",
-        details=json.dumps({"count": len(body.uuids), "success": success, "failed": failed}),
+        details=json.dumps({"count": len(body.uuids), "uuids": body.uuids[:100], "success": success, "failed": failed}),
         ip_address=get_client_ip(request),
     )
     return BulkOperationResult(success=success, failed=failed, errors=errors)
@@ -1785,7 +2098,7 @@ async def bulk_disable_users(
     success, failed, errors = 0, 0, []
     for uuid in body.uuids:
         try:
-            await api_client.disable_user(uuid)
+            await api_client.disable_user(await _resolve_user_key(uuid))
             success += 1
         except Exception as e:
             failed += 1
@@ -1794,7 +2107,7 @@ async def bulk_disable_users(
     await write_audit_log(
         admin_id=admin.account_id, admin_username=admin.username,
         action="user.bulk_disable", resource="users", resource_id="bulk",
-        details=json.dumps({"count": len(body.uuids), "success": success, "failed": failed}),
+        details=json.dumps({"count": len(body.uuids), "uuids": body.uuids[:100], "success": success, "failed": failed}),
         ip_address=get_client_ip(request),
     )
     return BulkOperationResult(success=success, failed=failed, errors=errors)
@@ -1831,7 +2144,7 @@ async def bulk_delete_users(
                     used_bytes = existing.get("usedTrafficBytes") or 0
                     traffic_limit = existing.get("trafficLimitBytes") or 0
 
-            await api_client.delete_user(uuid)
+            await api_client.delete_user(await _resolve_user_key(uuid))
             if db_service.is_connected:
                 try:
                     await db_service.delete_user(uuid)
@@ -1854,7 +2167,7 @@ async def bulk_delete_users(
     await write_audit_log(
         admin_id=admin.account_id, admin_username=admin.username,
         action="user.bulk_delete", resource="users", resource_id="bulk",
-        details=json.dumps({"count": len(body.uuids), "success": success, "failed": failed}),
+        details=json.dumps({"count": len(body.uuids), "uuids": body.uuids[:100], "success": success, "failed": failed}),
         ip_address=get_client_ip(request),
     )
     return BulkOperationResult(success=success, failed=failed, errors=errors)
@@ -1883,7 +2196,7 @@ async def bulk_reset_traffic(
     success, failed, errors = 0, 0, []
     for uuid in body.uuids:
         try:
-            await api_client.reset_user_traffic(uuid)
+            await api_client.reset_user_traffic(await _resolve_user_key(uuid))
             success += 1
         except Exception as e:
             failed += 1
@@ -1895,7 +2208,7 @@ async def bulk_reset_traffic(
     await write_audit_log(
         admin_id=admin.account_id, admin_username=admin.username,
         action="user.bulk_reset_traffic", resource="users", resource_id="bulk",
-        details=json.dumps({"count": len(body.uuids), "success": success, "failed": failed}),
+        details=json.dumps({"count": len(body.uuids), "uuids": body.uuids[:100], "success": success, "failed": failed}),
         ip_address=get_client_ip(request),
     )
     return BulkOperationResult(success=success, failed=failed, errors=errors)
@@ -1965,7 +2278,7 @@ async def bulk_reassign_users(
     await write_audit_log(
         admin_id=admin.account_id, admin_username=admin.username,
         action="user.bulk_reassign", resource="users", resource_id="bulk",
-        details=json.dumps({"count": len(body.uuids), "success": success, "failed": failed, "new_admin_id": body.new_admin_id}),
+        details=json.dumps({"count": len(body.uuids), "uuids": body.uuids[:100], "success": success, "failed": failed, "new_admin_id": body.new_admin_id}),
         ip_address=get_client_ip(request),
     )
     return BulkOperationResult(success=success, failed=failed, errors=errors)
@@ -2024,7 +2337,7 @@ async def get_user_connection_keys(
         if not u:
             raise api_error(404, E.USER_NOT_FOUND)
     try:
-        result = await api_client.get_subscription_connection_keys(user_uuid)
+        result = await api_client.get_subscription_connection_keys(await _resolve_user_key(user_uuid))
         payload = result.get("response", result) if isinstance(result, dict) else result
         return payload
     except Exception as e:
@@ -2044,7 +2357,7 @@ async def fetch_user_ips(
     from shared.api_client import api_client
 
     try:
-        result = await api_client.fetch_user_ips(user_uuid)
+        result = await api_client.fetch_user_ips(await _resolve_user_key(user_uuid))
         payload = result.get("response", result) if isinstance(result, dict) else result
         return payload
     except Exception as e:
@@ -2203,7 +2516,7 @@ async def bulk_unassign_admin(
         await write_audit_log(
             admin_id=admin.account_id, admin_username=admin.username,
             action="user.bulk_unassign_admin", resource="users", resource_id="bulk",
-            details=json.dumps({"count": len(body.uuids), "success": success, "failed": failed}),
+            details=json.dumps({"count": len(body.uuids), "uuids": body.uuids[:100], "success": success, "failed": failed}),
             ip_address=get_client_ip(request),
         )
         return BulkOperationResult(success=success, failed=failed, errors=errors)
@@ -2301,7 +2614,7 @@ async def drop_user_connections(
 
     try:
         result = await api_client.drop_connections(
-            drop_by={"by": "userUuids", "userUuids": [user_uuid]},
+            drop_by={"by": "userIds", "userIds": [await _resolve_user_key(user_uuid)]},
             target_nodes=target_nodes,
         )
         payload = result.get("response", result) if isinstance(result, dict) else result
@@ -2329,6 +2642,8 @@ async def fetch_users_ips_by_node(
     """Запускает сбор IP всех пользователей на ноде. Возвращает jobId."""
     from shared.api_client import api_client
 
+    if not await check_access(admin, "node", node_uuid, "view"):
+        raise api_error(403, E.FORBIDDEN)
     try:
         result = await api_client.fetch_users_ips_by_node(node_uuid)
         payload = result.get("response", result) if isinstance(result, dict) else result
@@ -2344,14 +2659,58 @@ async def get_fetch_users_ips_result(
     job_id: str,
     admin: AdminUser = Depends(require_permission("users", "view")),
 ):
-    """Получает результат сбора IP пользователей по jobId."""
+    """Получает результат сбора IP пользователей по jobId.
+
+    Панель отдаёт юзеров числовым id — подставляем uuid и имя из нашей базы,
+    чтобы админ видел, кто это, и мог открыть карточку. Юзеров вне зоны
+    видимости админа из ответа убираем: иначе ограниченный админ получал бы
+    адреса всех юзеров ноды.
+    """
     from shared.api_client import api_client
 
+    if not await check_access(admin, "node", node_uuid, "view"):
+        raise api_error(403, E.FORBIDDEN)
     try:
         result = await api_client.get_fetch_users_ips_result(job_id)
-        payload = result.get("response", result) if isinstance(result, dict) else result
-        return payload
     except Exception as e:
         logger.error("Failed to get fetch users IPs result for job %s: %s", job_id, e)
         raise api_error(502, E.API_SERVICE_UNAVAILABLE)
+    payload = result.get("response", result) if isinstance(result, dict) else result
+    inner = payload.get("result") if isinstance(payload, dict) else None
+    if isinstance(inner, dict) and isinstance(inner.get("users"), list):
+        inner["users"] = await _resolve_node_ip_users(admin, inner["users"])
+    return payload
+
+
+async def _resolve_node_ip_users(admin, users: list) -> list:
+    """Числовые id панели → uuid и имя; невидимых админу юзеров отбросить."""
+    from shared.database import db_service
+
+    ids = []
+    for u in users:
+        try:
+            ids.append(int(u.get("userId")))
+        except (TypeError, ValueError, AttributeError):
+            continue
+    known = {}
+    if ids and db_service.is_connected:
+        async with db_service.acquire() as conn:
+            rows = await conn.fetch(
+                select_sql(USERS_TABLE, "id, uuid::text AS uuid, username", "WHERE id = ANY($1::bigint[])"),
+                ids,
+            )
+        known = {int(r["id"]): (r["uuid"], r["username"]) for r in rows}
+    visible = await get_visible_user_uuids(admin)
+    out = []
+    for u in users:
+        if not isinstance(u, dict):
+            continue
+        try:
+            uuid, username = known.get(int(u.get("userId")), (None, None))
+        except (TypeError, ValueError):
+            uuid, username = None, None
+        if visible is not None and (uuid is None or uuid.lower() not in visible):
+            continue
+        out.append({**u, "uuid": uuid, "username": username})
+    return out
 

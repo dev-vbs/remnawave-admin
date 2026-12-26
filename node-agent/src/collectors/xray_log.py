@@ -10,7 +10,7 @@
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -23,12 +23,26 @@ logger = logging.getLogger(__name__)
 # Расширенный формат: захватывает destination + routing tags
 # 2026/01/28 11:23:18 from 188.170.87.33:20129 accepted tcp:accounts.google.com:443 [Sweden1 >> DIRECT] email: 154
 # Группы: timestamp, client_ip, client_port, destination, inbound_tag, outbound_tag, user_id
+#
+# Стрелка между тегами зависит от того, КАК Xray выбрал аутбаунд
+# (app/dispatcher/default.go): `>>` — аутбаунд по умолчанию, `->` / `==>` —
+# по правилу роутинга, `=>` / `->` — балансером (обозначения менялись между
+# версиями ядра). У ноды, где весь трафик идёт по правилам (каскады, WARP,
+# блокировки), строк с `>>` нет вовсе — такие строки раньше падали в базовый
+# паттерн, и тег инбаунда терялся.
+#
+# Источник бывает с префиксом сети — `from tcp:1.2.3.4:1334`: для подсоединений
+# внутри mux-сессии Xray кладёт в From не net.Addr, а свой net.Destination
+# (common/mux/server.go), и тот печатается как `tcp:`/`udp:` + адрес. В mux
+# (XUDP) VLESS-клиент заворачивает UDP — с flow Vision весь, — так что на
+# практике это строки с UDP-целями вроде QUIC. В client_ip префикс не попадает.
 LOG_PATTERN_EXTENDED = re.compile(
     r"(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+from\s+"
+    r"(?:tcp:|udp:)?"                     # сеть источника (mux/XUDP)
     r"(?:\[?([0-9a-fA-F:\.]+)\]?)"       # IPv4 или IPv6
     r":(\d+)\s+accepted\s+"
     r"(?:tcp|udp):(\S+)\s+"               # destination (e.g. tracker.example.com:6881)
-    r"\[([^\]]*?)\s*>>\s*([^\]]*?)\]\s+"  # [inbound_tag >> outbound_tag]
+    r"\[([^\]]*?)\s*(?:>>|==>|=>|->)\s*([^\]]*?)\]\s+"  # [inbound_tag >> outbound_tag] / [in -> out] / [in ==> out]
     r"email:\s*(\d+)",
     re.IGNORECASE,
 )
@@ -36,6 +50,7 @@ LOG_PATTERN_EXTENDED = re.compile(
 # Fallback: базовый паттерн для нестандартных строк (без routing brackets и т.п.)
 LOG_PATTERN_BASIC = re.compile(
     r"(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+from\s+"
+    r"(?:tcp:|udp:)?"               # сеть источника (mux/XUDP)
     r"(?:\[?([0-9a-fA-F:\.]+)\]?)"  # IPv4 или IPv6
     r":(\d+)\s+accepted.*?email:\s*(\d+)",
     re.IGNORECASE,
@@ -65,10 +80,69 @@ def _parse_timestamp(s: str) -> datetime:
         return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+_TS_PREFIX = re.compile(r"^(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)")
+_OFFSET_STEP = timedelta(minutes=15)  # пояса кратны четверти часа
+
+
+def _log_utc_offset(lines: list[str], mtime: float) -> Optional[timedelta]:
+    """На сколько время в строках лога опережает UTC.
+
+    Xray пишет в лог локальное время своего контейнера (Ldate|Ltime без
+    LUTC), а mtime файла — момент той же записи по часам ядра. Их разница,
+    округлённая до четверти часа, и есть пояс ноды; задержка записи в неё
+    не попадает. Сравнить не с чем — None.
+    """
+    written = datetime.fromtimestamp(mtime, timezone.utc).replace(tzinfo=None)
+    for line in reversed(lines):
+        match = _TS_PREFIX.match(line.strip())
+        if match:
+            stamped = _parse_timestamp(match.group(1))
+            return round((stamped - written) / _OFFSET_STEP) * _OFFSET_STEP
+    return None
+
+
+def _log_time(ts_str: str, utc_offset: timedelta) -> datetime:
+    """Время строки лога в UTC."""
+    try:
+        return _parse_timestamp(ts_str) - utc_offset
+    except Exception:
+        return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _merge_connection(
+    connections_map: dict,
+    key: tuple[str, str],
+    when: datetime,
+    user_identifier: str,
+    inbound_tag: Optional[str],
+    outbounds=(),
+) -> None:
+    """Одна запись на (пользователь, IP) за кусок лога.
+
+    Время и тег инбаунда — по самой поздней строке; ``inbound_tag=None`` —
+    строка без тегов (базовый regex), тогда известный тег не затираем.
+    Аутбаунды копятся множеством: за батч человек уходит в несколько веток
+    сразу (сайт — в DIRECT, заблокированный — в WARP, остальное — каскадом),
+    и последняя строка не должна затирать остальные.
+    """
+    prev = connections_map.get(key)
+    outs = {o for o in outbounds if o}
+    if prev is not None:
+        outs |= prev[3]
+        if when <= prev[0]:
+            connections_map[key] = (prev[0], prev[1], prev[2], outs)
+            return
+    if inbound_tag is None:
+        inbound_tag = prev[2] if prev is not None else ""
+    connections_map[key] = (when, user_identifier, inbound_tag, outs)
+
+
 def _parse_lines(
     lines: list[str],
     node_uuid: str,
     torrent_tag: str = "TORRENT",
+    torrent_oracle=None,
+    utc_offset: timedelta = timedelta(0),
 ) -> tuple[list[ConnectionReport], list[TorrentEvent], int, int, int]:
     """
     Парсит строки лога Xray и возвращает подключения + торрент-события.
@@ -76,11 +150,28 @@ def _parse_lines(
     Общая логика парсинга для polling и realtime режимов.
     Подключения группируются по (user_email, ip); торрент-события сохраняются все.
 
+    ``torrent_oracle`` — необязательный второй источник правды (nDPI). Xray
+    ставит тег TORRENT только на открытое рукопожатие BitTorrent, а
+    зашифрованный поток, DHT и uTP проходят мимо. Оракул отвечает на вопрос
+    «по этому адресу только что видели торрент?»; чей это клиент, знает
+    только лог, поэтому связка живёт здесь.
+
+    ``utc_offset`` — на сколько время в строках опережает UTC
+    (см. ``_log_utc_offset``); метки отдаются уже в UTC.
+
     Returns:
         (connections, torrent_events, lines_count, accepted_lines, matched_lines)
     """
-    connections_map: dict[tuple[str, str], tuple[datetime, str]] = {}
+    # (время последней строки, кто, тег инбаунда, аутбаунды за кусок лога)
+    connections_map: dict[tuple[str, str], tuple[datetime, str, str, set[str]]] = {}
     torrent_events: list[TorrentEvent] = []
+    # Кандидаты от nDPI вместе с тем, чем они были бы как обычное
+    # подключение: не подтвердится обвинение — вернём их туда.
+    ndpi_candidates: list = []
+    # Кто вообще ходил на каждый адрес в этом куске лога — по всем строкам,
+    # а не только по кандидатам: сосед мог прийти на тот же адрес и с тегом
+    # роутинга, и вовсе без вердикта.
+    users_per_destination: dict[str, set[str]] = {}
 
     lines_count = 0
     accepted_lines = 0
@@ -101,11 +192,9 @@ def _parse_lines(
             matched_lines += 1
             ts_str, client_ip, client_port, destination, inbound_tag, outbound_tag, user_id = match.groups()
             user_identifier = f"user_{user_id}"
+            users_per_destination.setdefault(destination, set()).add(user_identifier)
 
-            try:
-                detected_at = _parse_timestamp(ts_str)
-            except Exception:
-                detected_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            detected_at = _log_time(ts_str, utc_offset)
 
             # Проверяем торрент-тег
             if outbound_tag.strip().upper() == torrent_tag.upper():
@@ -117,17 +206,40 @@ def _parse_lines(
                     outbound_tag=outbound_tag.strip(),
                     node_uuid=node_uuid,
                     detected_at=detected_at,
+                    detected_by="xray_routing",
                 ))
                 continue  # Торрент-подключения не добавляем в обычные connections
 
-            # Обычное подключение
+            # Xray тега не поставил, но nDPI по этому же адресу назначения
+            # только что видел торрент — значит поток шифрованный либо это
+            # DHT/uTP, до рукопожатия дело не дошло. Решение откладываем:
+            # вердикт висит на адресе, а кто за ним стоял — выяснится, когда
+            # разберём весь кусок лога.
+            if torrent_oracle is not None and torrent_oracle.is_torrent(destination):
+                ndpi_candidates.append((
+                    TorrentEvent(
+                        user_email=user_identifier,
+                        ip_address=client_ip,
+                        destination=destination,
+                        inbound_tag=inbound_tag.strip(),
+                        outbound_tag="",
+                        node_uuid=node_uuid,
+                        detected_at=detected_at,
+                        detected_by="ndpi",
+                    ),
+                    (user_identifier, client_ip),
+                    (detected_at, user_identifier, inbound_tag.strip(), [outbound_tag.strip()]),
+                ))
+                continue
+
+            # Обычное подключение. Тег инбаунда несём дальше: у ноды с
+            # несколькими инбаундами иначе не понять, каким классом
+            # (reality/ws/xhttp) человек реально пользовался.
             key = (user_identifier, client_ip)
-            if key not in connections_map:
-                connections_map[key] = (detected_at, user_identifier)
-            else:
-                existing_time, _ = connections_map[key]
-                if detected_at > existing_time:
-                    connections_map[key] = (detected_at, user_identifier)
+            _merge_connection(
+                connections_map, key, detected_at, user_identifier,
+                inbound_tag.strip(), [outbound_tag.strip()],
+            )
             continue
 
         # Fallback: базовый regex (4 группы, без destination/tags)
@@ -140,17 +252,21 @@ def _parse_lines(
         user_identifier = f"user_{user_id}"
         key = (user_identifier, client_ip)
 
-        try:
-            connected_at = _parse_timestamp(ts_str)
-        except Exception:
-            connected_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        connected_at = _log_time(ts_str, utc_offset)
 
-        if key not in connections_map:
-            connections_map[key] = (connected_at, user_identifier)
-        else:
-            existing_time, _ = connections_map[key]
-            if connected_at > existing_time:
-                connections_map[key] = (connected_at, user_identifier)
+        _merge_connection(connections_map, key, connected_at, user_identifier, None)
+
+    # Вердикт nDPI висит на адресе назначения, а не на человеке. За одним
+    # адресом мессенджера или CDN в то же окно сидит пол-ноды: один вердикт
+    # сделал бы нарушителями всех разом — на проде так прилетело четверым
+    # за адрес Meta. Пока не видно, что к адресу ходил ровно один
+    # пользователь, обвинять некого; остальные кандидаты возвращаются в
+    # обычные подключения, чтобы не пропасть из учёта.
+    for candidate, key, value in ndpi_candidates:
+        if len(users_per_destination.get(candidate.destination, ())) == 1:
+            torrent_events.append(candidate)
+            continue
+        _merge_connection(connections_map, key, *value)
 
     # Преобразуем в список ConnectionReport
     connections = [
@@ -162,14 +278,61 @@ def _parse_lines(
             disconnected_at=None,
             bytes_sent=0,
             bytes_received=0,
+            inbound_tag=inbound_tag,
+            # Отсортированным: коллектор переписывает строку подключения при
+            # любом изменении device_info, и на перестановках делал бы это
+            # каждый батч.
+            outbound_tags=sorted(outbounds),
         )
-        for (user_identifier, client_ip), (connected_at, _) in connections_map.items()
+        for (user_identifier, client_ip), (connected_at, _, inbound_tag, outbounds) in connections_map.items()
     ]
 
     return connections, torrent_events, lines_count, accepted_lines, matched_lines
 
 
-class XrayLogCollector(BaseCollector):
+class _TorrentOracleMixin:
+    """Второй источник правды про торренты — общий для обоих режимов чтения.
+
+    Xray ставит тег TORRENT только на открытое рукопожатие BitTorrent.
+    Оракул (nDPI) добирает то, что прошло мимо: шифрованный поток, DHT,
+    uTP. ``None`` — работаем как раньше, на одном теге роутинга.
+    """
+
+    torrent_oracle = None
+
+    def _oracle_if_enabled(self):
+        return self.torrent_oracle if getattr(self, "_torrent_enabled", False) else None
+
+
+class _LogClockMixin:
+    """Поправка на часы Xray — общая для обоих режимов чтения.
+
+    Xray ставит в строки локальное время своего контейнера, а агент живёт
+    в UTC и о поясе ноды не знает: у ноды с TZ=Europe/Samara подключения
+    уезжали на четыре часа в будущее. Пояс восстанавливается по mtime
+    файла и запоминается — в куске без единой метки поправка прежняя.
+    """
+
+    _utc_offset = timedelta(0)
+
+    def _calibrate(self, lines: list[str], mtime: Optional[float]) -> timedelta:
+        offset = _log_utc_offset(lines, mtime) if mtime is not None else None
+        if offset is not None and offset != self._utc_offset:
+            logger.info(
+                "Xray log clock is %+.2f h from UTC, timestamps adjusted",
+                offset.total_seconds() / 3600,
+            )
+            self._utc_offset = offset
+        return self._utc_offset
+
+    async def _mtime(self) -> Optional[float]:
+        try:
+            return (await asyncio.to_thread(self._log_path.stat)).st_mtime
+        except OSError:
+            return None
+
+
+class XrayLogCollector(_LogClockMixin, _TorrentOracleMixin, BaseCollector):
     """Читает access.log Xray и возвращает список подключений (accepted)."""
 
     def __init__(self, settings: Settings):
@@ -191,7 +354,11 @@ class XrayLogCollector(BaseCollector):
         self._last_torrent_events = []
 
         if not self._log_path.exists():
-            logger.warning("Log file does not exist: %s", self._log_path)
+            # Без Xray (свой сервер в мониторинге) лога не будет никогда —
+            # предупреждаем один раз, а не каждым циклом.
+            if not getattr(self, "_missing_warned", False):
+                logger.warning("Log file does not exist: %s — collecting metrics only", self._log_path)
+                self._missing_warned = True
             return []
 
         try:
@@ -214,9 +381,12 @@ class XrayLogCollector(BaseCollector):
             logger.warning("Cannot read log file %s: %s", self._log_path, e)
             return []
 
+        lines = content.splitlines()
         tag = self._torrent_tag if self._torrent_enabled else "__DISABLED__"
         connections, torrent_events, lines_count, accepted_lines, matched_lines = _parse_lines(
-            content.splitlines(), self._node_uuid, torrent_tag=tag
+            lines, self._node_uuid, torrent_tag=tag,
+            torrent_oracle=self._oracle_if_enabled(),
+            utc_offset=self._calibrate(lines, stat.st_mtime),
         )
         self._last_torrent_events = torrent_events
 
@@ -242,7 +412,7 @@ def _read_tail(path: Path, size: int) -> str:
         return f.read().decode("utf-8", errors="replace")
 
 
-class XrayLogRealtimeCollector(BaseCollector):
+class XrayLogRealtimeCollector(_LogClockMixin, _TorrentOracleMixin, BaseCollector):
     """
     Real-time парсер access.log Xray.
     
@@ -270,7 +440,9 @@ class XrayLogRealtimeCollector(BaseCollector):
     async def _initialize_position(self) -> None:
         """Инициализирует позицию чтения: читает последние N байт и устанавливает позицию в конец."""
         if not self._log_path.exists():
-            logger.warning("Log file does not exist: %s", self._log_path)
+            if not getattr(self, "_missing_warned", False):
+                logger.warning("Log file does not exist: %s — collecting metrics only", self._log_path)
+                self._missing_warned = True
             self._file_position = 0
             self._file_inode = None
             return
@@ -415,7 +587,9 @@ class XrayLogRealtimeCollector(BaseCollector):
 
         tag = self._torrent_tag if self._torrent_enabled else "__DISABLED__"
         connections, torrent_events, lines_count, accepted_lines, matched_lines = _parse_lines(
-            new_lines, self._node_uuid, torrent_tag=tag
+            new_lines, self._node_uuid, torrent_tag=tag,
+            torrent_oracle=self._oracle_if_enabled(),
+            utc_offset=self._calibrate(new_lines, await self._mtime()),
         )
         self._last_torrent_events = torrent_events
 

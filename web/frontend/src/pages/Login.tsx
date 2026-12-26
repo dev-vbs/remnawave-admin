@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useMemo, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
+import { PasswordStrengthBar, getPasswordStrength } from '@/components/PasswordStrengthBar'
 import { useQuery } from '@tanstack/react-query'
 import { useAuthStore } from '../store/authStore'
 import { authApi, TelegramUser, AuthMethods, OauthProvider } from '../api/auth'
@@ -26,6 +27,7 @@ import { Label } from '@/components/ui/label'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
 import { BrandLogo } from '@/components/brand/BrandLogo'
+import { getTelegramInitData } from '@/lib/telegramWebApp'
 
 declare global {
   interface Window {
@@ -61,114 +63,6 @@ function generatePassword(length = 16): string {
     ;[chars[i], chars[j]] = [chars[j], chars[i]]
   }
   return chars.join('')
-}
-
-// Password strength calculation
-interface PasswordStrength {
-  score: number // 0-100
-  level: 'none' | 'weak' | 'fair' | 'good' | 'strong'
-  label: string
-  color: string
-  checks: {
-    length: boolean
-    lower: boolean
-    upper: boolean
-    digit: boolean
-    special: boolean
-    noCyrillic: boolean
-  }
-}
-
-// Cyrillic characters that look identical to Latin (С/C, А/A, Е/E, etc.)
-const CYRILLIC_RE = /[\u0400-\u04FF]/
-
-function getPasswordStrength(password: string): PasswordStrength {
-  const checks = {
-    length: password.length >= 8,
-    lower: /[a-z]/.test(password),
-    upper: /[A-Z]/.test(password),
-    digit: /\d/.test(password),
-    special: /[!@#$%^&*_+\-=\[\]{}|;:',.<>?/\\~`"()]/.test(password),
-    noCyrillic: !CYRILLIC_RE.test(password),
-  }
-
-  const { noCyrillic, ...coreChecks } = checks
-  const passedCount = Object.values(coreChecks).filter(Boolean).length
-  let score = passedCount * 16 // max 80
-
-  // Bonus for length
-  if (password.length >= 12) score += 10
-  if (password.length >= 16) score += 10
-
-  score = Math.min(100, score)
-
-  if (password.length === 0) return { score: 0, level: 'none', label: '', color: '', checks }
-  if (score < 30) return { score, level: 'weak', label: 'login.passwordStrength.weak', color: '#ef4444', checks }
-  if (score < 60) return { score, level: 'fair', label: 'login.passwordStrength.fair', color: '#f59e0b', checks }
-  if (score < 80) return { score, level: 'good', label: 'login.passwordStrength.good', color: '#22c55e', checks }
-  return { score, level: 'strong', label: 'login.passwordStrength.strong', color: '#10b981', checks }
-}
-
-// Password strength bar component
-function PasswordStrengthBar({ password }: { password: string }) {
-  const { t } = useTranslation()
-  const strength = useMemo(() => getPasswordStrength(password), [password])
-
-  if (password.length === 0) return null
-
-  return (
-    <div className="space-y-2 animate-fade-in">
-      {/* Strength bar */}
-      <div className="flex items-center gap-2">
-        <div className="flex-1 h-1.5 rounded-full bg-[var(--glass-bg)] overflow-hidden">
-          <div
-            className="h-full rounded-full transition-all duration-500 ease-out"
-            style={{
-              width: `${strength.score}%`,
-              backgroundColor: strength.color,
-              boxShadow: `0 0 8px ${strength.color}40`,
-            }}
-          />
-        </div>
-        <span
-          className="text-[11px] font-medium min-w-[60px] text-right transition-colors duration-300"
-          style={{ color: strength.color }}
-        >
-          {strength.label ? t(strength.label) : ''}
-        </span>
-      </div>
-
-      {/* Cyrillic warning */}
-      {!strength.checks.noCyrillic && (
-        <div className="text-[11px] flex items-center gap-1 text-amber-400 animate-fade-in">
-          <X className="w-3 h-3 shrink-0" />
-          {t('login.passwordChecks.noCyrillic')}
-        </div>
-      )}
-
-      {/* Requirement checks */}
-      <div className="grid grid-cols-2 gap-x-4 gap-y-0.5">
-        {[
-          { ok: strength.checks.length, text: t('login.passwordChecks.length') },
-          { ok: strength.checks.lower, text: t('login.passwordChecks.lower') },
-          { ok: strength.checks.upper, text: t('login.passwordChecks.upper') },
-          { ok: strength.checks.digit, text: t('login.passwordChecks.digit') },
-          { ok: strength.checks.special, text: t('login.passwordChecks.special') },
-        ].map((c) => (
-          <div
-            key={c.text}
-            className={cn(
-              'text-[11px] flex items-center gap-1 transition-colors duration-200',
-              c.ok ? 'text-green-400' : 'text-dark-300'
-            )}
-          >
-            {c.ok ? <Check className="w-3 h-3" /> : <X className="w-3 h-3" />}
-            {c.text}
-          </div>
-        ))}
-      </div>
-    </div>
-  )
 }
 
 // TOTP code input form (shared between setup and verify)
@@ -312,6 +206,7 @@ export default function Login() {
   }, [brand])
   const {
     login,
+    loginWithTelegramWebApp,
     loginWithPassword,
     loginWithPasskey,
     register,
@@ -331,7 +226,15 @@ export default function Login() {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout>>()
 
   // Auth methods
-  const [authMethods, setAuthMethods] = useState<AuthMethods>({ telegram: true, password: true, totp_required: false })
+  const [authMethods, setAuthMethods] = useState<AuthMethods>({ telegram: true, telegram_webapp: true, password: true, totp_required: false })
+
+  // Telegram Mini App: initData снимаются один раз при загрузке вкладки.
+  // 'pending' — идёт автовход, 'failed'/'off' — показываем обычные методы.
+  const miniAppInitData = useMemo(() => getTelegramInitData(), [])
+  const [miniAppAuth, setMiniAppAuth] = useState<'pending' | 'failed' | 'off'>(
+    miniAppInitData ? 'pending' : 'off'
+  )
+  const miniAppAttempted = useRef(false)
 
   // Setup check
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null)
@@ -357,7 +260,7 @@ export default function Login() {
   const [copiedPassword, setCopiedPassword] = useState(false)
 
   const regStrength = useMemo(() => getPasswordStrength(regPassword), [regPassword])
-  const regAllChecks = Object.values(regStrength.checks).every(Boolean)
+  const regAllChecks = regStrength.ok
   const regPasswordsMatch = regPassword === regConfirmPassword && regConfirmPassword.length > 0
   const canRegister =
     regUsername.trim().length >= 3 && regAllChecks && regPasswordsMatch && !isLoading
@@ -392,6 +295,41 @@ export default function Login() {
     checkSetupStatus()
   }, [isAuthenticated, navigate, checkSetupStatus])
 
+  // Автовход в Telegram Mini App. Пробуем один раз за загрузку вкладки;
+  // при любой ошибке (метод выключен, юзер не админ, протухшие initData)
+  // молча откатываемся на обычный экран входа — виджет, пароль, passkey.
+  useEffect(() => {
+    if (miniAppAuth !== 'pending' || !setupChecked || isAuthenticated) return
+
+    if (apiUnreachable || needsSetup || !authMethods.telegram_webapp || !miniAppInitData) {
+      setMiniAppAuth('off')
+      return
+    }
+
+    if (miniAppAttempted.current) return
+    miniAppAttempted.current = true
+
+    loginWithTelegramWebApp(miniAppInitData)
+      .then(() => {
+        if (useAuthStore.getState().requires2fa) {
+          setMiniAppAuth('off')
+        } else {
+          navigate('/')
+        }
+      })
+      .catch(() => setMiniAppAuth('failed'))
+  }, [
+    miniAppAuth,
+    miniAppInitData,
+    setupChecked,
+    apiUnreachable,
+    needsSetup,
+    authMethods.telegram_webapp,
+    isAuthenticated,
+    loginWithTelegramWebApp,
+    navigate,
+  ])
+
   // Auto-trigger TOTP setup when 2FA is required but not yet configured
   useEffect(() => {
     if (requires2fa && !totpEnabled && !totpSetupData && !isLoading) {
@@ -402,6 +340,7 @@ export default function Login() {
   // Setup Telegram widget
   useEffect(() => {
     if (isAuthenticated || needsSetup || !authMethods.telegram) return
+    if (miniAppAuth === 'pending') return
 
     window.TelegramLoginWidget = {
       dataOnauth: async (user: TelegramUser) => {
@@ -457,7 +396,7 @@ export default function Login() {
         containerRef.current.removeChild(script)
       }
     }
-  }, [isAuthenticated, navigate, login, needsSetup, authMethods.telegram])
+  }, [isAuthenticated, navigate, login, needsSetup, authMethods.telegram, miniAppAuth])
 
   const handlePasswordLogin = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -685,7 +624,9 @@ export default function Login() {
               >
                 <div className="flex items-start gap-2.5">
                   <AlertCircle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
-                  <p className="text-sm text-red-400 leading-relaxed flex-1">{error}</p>
+                  <p className="text-sm text-red-400 leading-relaxed flex-1">
+                    {miniAppAuth === 'failed' ? `${t('login.miniAppFailed')}: ${error}` : error}
+                  </p>
                   <button
                     onClick={clearError}
                     className="text-red-400/60 hover:text-red-400 transition-colors shrink-0"
@@ -697,7 +638,7 @@ export default function Login() {
             )}
 
             {/* Loading */}
-            {isLoading && (
+            {(isLoading || miniAppAuth === 'pending') && (
               <div className="flex flex-col items-center py-6 animate-fade-in">
                 <div className="relative">
                   <div
@@ -711,12 +652,16 @@ export default function Login() {
                   <Loader2 className="h-8 w-8 animate-spin text-teal-500 relative" />
                 </div>
                 <p className="mt-3 text-sm text-dark-200">
-                  {needsSetup ? t('login.creatingAccount') : t('login.loggingIn')}
+                  {miniAppAuth === 'pending'
+                    ? t('login.miniAppLoggingIn')
+                    : needsSetup
+                      ? t('login.creatingAccount')
+                      : t('login.loggingIn')}
                 </p>
               </div>
             )}
 
-            {!isLoading && (
+            {!isLoading && miniAppAuth !== 'pending' && (
               <>
                 {/* TOTP 2FA flow */}
                 {requires2fa ? (

@@ -106,6 +106,12 @@ async def agent_websocket(
     await _set_agent_v2_status(node_uuid, True)
     await _broadcast_agent_status(node_uuid, True)
 
+    # Реконнект агента = подтверждение успешного «Обновления агента»: сам
+    # скрипт умирает вместе со старым контейнером и не всегда успевает
+    # доложить финальный статус — команда зависала в running и позже падала
+    # в «Timed out»/Error при фактически УСПЕШНОМ обновлении.
+    await _resolve_pending_update_commands(node_uuid)
+
     # Push blocked IPs to newly connected agent (always send, even if empty — clears stale rules)
     try:
         from shared.database import db_service
@@ -113,12 +119,39 @@ async def agent_websocket(
         from web.backend.core.agent_hmac import sign_command_with_ts
         cmd = {"type": "sync_blocked_ips", "ips": blocked, "mode": "replace"}
         payload, sig = sign_command_with_ts(cmd, token)
-        await agent_manager.send_command(node_uuid, {
-            "type": "command", "payload": payload, "signature": sig,
-        })
+        payload["_sig"] = sig
+        await agent_manager.send_command(node_uuid, payload)
         logger.info("Pushed %d blocked IPs to agent %s", len(blocked), node_uuid)
     except Exception as e:
         logger.debug("Failed to push blocked IPs to agent %s: %s", node_uuid, e)
+
+    # Шейпер ноды — до персональных лимитов: программа у них одна, и пустой
+    # список урезаний иначе снял бы её, а следом шейпер поставил бы заново.
+    # Правила tc и программа eBPF не переживают перезагрузку ноды.
+    try:
+        from web.backend.core import shaper_rollout
+        await shaper_rollout.push_on_connect(node_uuid, token)
+    except Exception as e:
+        logger.debug("Failed to push shaper settings to agent %s: %s", node_uuid, e)
+
+    # Ограничения скорости — тоже заново: правила tc живут в ядре и не
+    # переживают перезагрузку ноды, а отпечаток отправленного надо забыть,
+    # иначе синхронизатор решит, что у агента всё на месте, и промолчит.
+    try:
+        from web.backend.core.throttle_sync import forget_node, push_throttles
+        forget_node(node_uuid)
+        await push_throttles(only_node=node_uuid)
+    except Exception as e:
+        logger.debug("Failed to push throttles to agent %s: %s", node_uuid, e)
+
+    # Состояние nDPI тоже отправляем при каждом подключении: агент после
+    # перезапуска про него не помнит, а панель — единственный источник
+    # правды об этом тумблере.
+    try:
+        from web.backend.core import ndpi_rollout
+        await ndpi_rollout.push_to_node(node_uuid, token)
+    except Exception as e:
+        logger.debug("Failed to push nDPI setting to agent %s: %s", node_uuid, e)
 
     try:
         while True:
@@ -153,8 +186,21 @@ async def agent_websocket(
                         logger.debug("Failed to update agent ping timestamp: %s", e)
 
                 elif msg_type == "command_result":
-                    # Agent finished executing a command — log it
-                    await _handle_command_result(node_uuid, msg)
+                    from web.backend.core import shaper_rollout
+                    if msg.get("command_id") == shaper_rollout.COMMAND_ID:
+                        # Ответ шейпера — состояние ноды, а не запись журнала скриптов
+                        await shaper_rollout.store_result(node_uuid, msg)
+                    else:
+                        # Agent finished executing a command — log it
+                        await _handle_command_result(node_uuid, msg)
+
+                elif msg_type == "shaper_penalties":
+                    # Кого шейпер ноды оштрафовал за объём — в историю и админу
+                    from web.backend.core import shaper_rollout
+                    try:
+                        await shaper_rollout.handle_penalties(node_uuid, msg.get("events"))
+                    except Exception as e:
+                        logger.warning("Failed to handle shaper penalties from %s: %s", node_uuid, e)
 
                 elif msg_type == "script_output":
                     # Streaming script output — forward to frontend SSE/WS
@@ -175,6 +221,15 @@ async def agent_websocket(
 
     except WebSocketDisconnect:
         pass
+    except RuntimeError as e:
+        # «Cannot call send once a close message has been sent» — агент разорвал
+        # соединение между чтением и ответом: перекат агента, рестарт ноды,
+        # обрыв связи. Писать уже некуда, но это обычная жизнь соединения,
+        # а не сбой сервера — в ошибках ему делать нечего.
+        if "close message has been sent" in str(e):
+            logger.debug("Agent WS closed mid-write (%s)", node_uuid)
+        else:
+            logger.error("Agent WS error (%s): %s", node_uuid, e)
     except Exception as e:
         logger.error("Agent WS error (%s): %s", node_uuid, e)
     finally:
@@ -182,6 +237,34 @@ async def agent_websocket(
         await _set_agent_v2_status(node_uuid, False)
         await _broadcast_agent_status(node_uuid, False)
         logger.info("Agent v2 disconnected: %s", node_uuid)
+
+
+async def _resolve_pending_update_commands(node_uuid: str) -> None:
+    """Закрыть зависшие running-команды update_agent при реконнекте агента.
+
+    Перекат убивает агента до/во время отправки command_result — реконнект
+    с новой версией и есть фактическое подтверждение успеха обновления.
+    """
+    try:
+        from shared.database import db_service
+        if not db_service.is_connected:
+            return
+        async with db_service.acquire() as conn:
+            updated = await conn.execute(
+                update_sql(
+                    NODE_COMMAND_LOG_TABLE,
+                    "status = 'completed', exit_code = 0, finished_at = NOW(), "
+                    "duration_ms = EXTRACT(EPOCH FROM (NOW() - started_at))::INTEGER * 1000, "
+                    "output = COALESCE(output, '') || E'\\n[агент переподключился — обновление применено]'",
+                    "node_uuid = $1 AND status = 'running' "
+                    "AND command_data LIKE 'script=update_agent%'",
+                ),
+                node_uuid,
+            )
+        if updated and not str(updated).endswith(" 0"):
+            logger.info("Resolved pending update_agent command for %s (agent reconnected)", node_uuid)
+    except Exception as e:
+        logger.debug("Failed to resolve pending update commands for %s: %s", node_uuid, e)
 
 
 async def _handle_command_result(node_uuid: str, msg: dict) -> None:

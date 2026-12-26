@@ -161,6 +161,46 @@ class TestListUsersRBAC:
         assert resp.status_code == 401
 
 
+class TestDetailFromPanel:
+    """Ответ панели 3.0.0+ приходит без uuid — схема должна собираться всё равно."""
+
+    def test_panel_v3_response_without_uuid(self):
+        """Боевой случай: панель ответила 201, а панель показала «внутреннюю ошибку»."""
+        from web.backend.api.v2.users import _detail_from_panel
+
+        panel_response = {
+            "id": 3823,
+            "shortUuid": "aBcD1234",
+            "username": "someone",
+            "status": "ACTIVE",
+            "hwid_device_count": 0,
+        }
+
+        detail = _detail_from_panel(panel_response, "11111111-2222-3333-4444-555555555555")
+
+        assert detail.uuid == "11111111-2222-3333-4444-555555555555"
+        assert detail.short_uuid == "aBcD1234"
+
+    def test_panel_v2_uuid_wins(self):
+        """У панели 2.x uuid свой — подменять его локальным нельзя."""
+        from web.backend.api.v2.users import _detail_from_panel
+
+        panel_response = {"uuid": "aaaaaaaa-0000-0000-0000-000000000000", "username": "someone"}
+
+        detail = _detail_from_panel(panel_response, "99999999-9999-9999-9999-999999999999")
+
+        assert detail.uuid == "aaaaaaaa-0000-0000-0000-000000000000"
+
+    def test_unknown_uuid_does_not_break_the_response(self):
+        """Пользователь создан. Ронять ответ из-за неизвестного uuid — худший исход."""
+        from web.backend.api.v2.users import _detail_from_panel
+
+        detail = _detail_from_panel({"id": 7, "username": "someone"}, "")
+
+        assert detail.uuid == ""
+        assert detail.username == "someone"
+
+
 class TestEnsureSnakeCase:
     """Tests for _ensure_snake_case helper."""
 
@@ -213,3 +253,172 @@ class TestParseDt:
     def test_invalid_string(self):
         from web.backend.api.v2.users import _parse_dt
         assert _parse_dt("not-a-date") is None
+
+
+class TestResolveUserByTelegramId:
+    """POST /api/v2/users/resolve — цифры это и внутренний id панели, и Telegram ID."""
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_telegram_id_when_panel_id_misses(self, client):
+        """Панель не знает такого id — ищем тот же номер как Telegram ID."""
+        found = {"uuid": "344ddd21-fead-483a-ae23-8c49e6b83ddb",
+                 "username": "GeologVPN_192647_6487", "shortUuid": "6U7X4Pn47FSb7JbumQJk"}
+
+        with patch("shared.api_client.api_client.get_user_by_id",
+                   new_callable=AsyncMock, side_effect=Exception("404")), \
+                patch("web.backend.api.v2.users._lookup_user_by_telegram_id",
+                      new_callable=AsyncMock, return_value={"response": found}), \
+                patch("web.backend.api.v2.users._resolve_visible_user_uuid",
+                      new_callable=AsyncMock, return_value=None):
+            resp = await client.post("/api/v2/users/resolve", json={"query": "127192647"})
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["username"] == "GeologVPN_192647_6487"
+
+    @pytest.mark.asyncio
+    async def test_panel_id_still_wins(self, client):
+        """Совпадение по внутреннему id панели по-прежнему возвращается первым."""
+        panel_user = {"uuid": "11111111-1111-1111-1111-111111111111", "username": "by-panel-id"}
+        tg_lookup = AsyncMock(return_value={"response": {"username": "by-telegram-id"}})
+
+        with patch("shared.api_client.api_client.get_user_by_id",
+                   new_callable=AsyncMock, return_value={"response": panel_user}), \
+                patch("web.backend.api.v2.users._lookup_user_by_telegram_id", new=tg_lookup), \
+                patch("web.backend.api.v2.users._resolve_visible_user_uuid",
+                      new_callable=AsyncMock, return_value=None):
+            resp = await client.post("/api/v2/users/resolve", json={"query": "42"})
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["username"] == "by-panel-id"
+        tg_lookup.assert_not_awaited()
+
+
+class TestLookupUserByTelegramId:
+    """_lookup_user_by_telegram_id — обёртка над локальной таблицей."""
+
+    @pytest.mark.asyncio
+    async def test_returns_response_envelope(self):
+        from web.backend.api.v2.users import _lookup_user_by_telegram_id
+
+        user = {"uuid": "abc", "username": "tg-user"}
+        with patch("shared.database.db_service") as db:
+            db.is_connected = True
+            db.get_user_by_telegram_id = AsyncMock(return_value=user)
+            assert await _lookup_user_by_telegram_id("127192647") == {"response": user}
+            db.get_user_by_telegram_id.assert_awaited_once_with(127192647)
+
+    @pytest.mark.asyncio
+    async def test_empty_when_not_found(self):
+        from web.backend.api.v2.users import _lookup_user_by_telegram_id
+
+        with patch("shared.database.db_service") as db:
+            db.is_connected = True
+            db.get_user_by_telegram_id = AsyncMock(return_value=None)
+            assert await _lookup_user_by_telegram_id("1") == {}
+
+    @pytest.mark.asyncio
+    async def test_empty_without_db(self):
+        from web.backend.api.v2.users import _lookup_user_by_telegram_id
+
+        with patch("shared.database.db_service") as db:
+            db.is_connected = False
+            assert await _lookup_user_by_telegram_id("1") == {}
+
+
+class TestResolveUserLocalFallback:
+    """Локальный фолбэк resolve: описание/заметка/Telegram ID ищутся по таблице users."""
+
+    @pytest.mark.asyncio
+    async def test_non_uuid_query_reaches_local_search(self, client):
+        """Регрессия: `uuid = $1` с текстом «vip-client» ронял запрос ошибкой
+        asyncpg «invalid UUID», и поиск по описанию никогда не срабатывал."""
+        from unittest.mock import MagicMock
+
+        seen = {}
+
+        async def fetchrow(sql, *args):
+            seen["sql"] = sql
+            seen["args"] = args
+            return {"uuid": "344ddd21-fead-483a-ae23-8c49e6b83ddb",
+                    "username": "by-description", "short_uuid": "6U7X4Pn47FSb7JbumQJk"}
+
+        conn = MagicMock()
+        conn.fetchrow = fetchrow
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=conn)
+        cm.__aexit__ = AsyncMock(return_value=False)
+        db = MagicMock()
+        db.is_connected = True
+        db.acquire = MagicMock(return_value=cm)
+
+        with patch("shared.api_client.api_client.get_user_by_username",
+                   new_callable=AsyncMock, side_effect=Exception("404")), \
+                patch("shared.api_client.api_client.get_user_by_short_uuid",
+                      new_callable=AsyncMock, side_effect=Exception("404")), \
+                patch("shared.database.db_service", db), \
+                patch("web.backend.api.v2.users._ensure_user_visible",
+                      new_callable=AsyncMock, return_value=None):
+            resp = await client.post("/api/v2/users/resolve", json={"query": "VIP-client"})
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["username"] == "by-description"
+        assert "uuid::text = $1" in seen["sql"]
+        assert "WHERE uuid = $1" not in seen["sql"]
+        assert seen["args"] == ("vip-client", "%vip-client%", "VIP-client")
+
+
+class TestUserTrafficHourly:
+    """/users/{uuid}/traffic-hourly — почасовой график по локальным дельтам синка."""
+
+    @staticmethod
+    def _hour(offset_hours: int):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+        return now - timedelta(hours=offset_hours)
+
+    @pytest.mark.asyncio
+    async def test_fills_empty_hours_with_zeros(self, client):
+        """Час без трафика строки в истории не оставляет — сетку добивает бэкенд."""
+        rows = [
+            {"bucket": self._hour(2), "node_uuid": "node-a", "node_name": "Germany", "bytes": 100},
+            {"bucket": self._hour(0), "node_uuid": "node-a", "node_name": "Germany", "bytes": 50},
+            {"bucket": self._hour(0), "node_uuid": "node-bbbbbbbb", "node_name": None, "bytes": 200},
+        ]
+        with patch("shared.database.db_service") as db, \
+                patch("web.backend.api.v2.users._ensure_user_visible",
+                      new_callable=AsyncMock, return_value=None):
+            db.is_connected = True
+            db.get_user_traffic_hourly = AsyncMock(return_value=rows)
+            resp = await client.get("/api/v2/users/aaa-111/traffic-hourly?hours=3")
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert [p["total_bytes"] for p in data["points"]] == [100, 0, 250]
+        assert data["total_bytes"] == 350
+        assert data["peak_bytes"] == 250
+        assert data["retention_hours"] == 48
+        # Ноды — по убыванию трафика; у снятой ноды имени нет, остаётся обрезок uuid
+        assert [n["node_uuid"] for n in data["nodes"]] == ["node-bbbbbbbb", "node-a"]
+        assert data["nodes"][0]["node_name"] == "node-bbb"
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_grid_without_db(self, client):
+        with patch("shared.database.db_service") as db, \
+                patch("web.backend.api.v2.users._ensure_user_visible",
+                      new_callable=AsyncMock, return_value=None):
+            db.is_connected = False
+            resp = await client.get("/api/v2/users/aaa-111/traffic-hourly")
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert len(data["points"]) == 24
+        assert data["total_bytes"] == 0
+        assert data["nodes"] == []
+
+    @pytest.mark.asyncio
+    async def test_rejects_depth_beyond_retention(self, client):
+        """Глубже ретеншна истории (48 ч) данных нет — просить бессмысленно."""
+        with patch("web.backend.api.v2.users._ensure_user_visible",
+                   new_callable=AsyncMock, return_value=None):
+            resp = await client.get("/api/v2/users/aaa-111/traffic-hourly?hours=49")
+        assert resp.status_code == 422

@@ -779,6 +779,41 @@
     padding-top: env(safe-area-inset-top, 0px);
   }
 
+  /* ── Telegram Mini App ──────────────────────────────────────
+     Внутри Telegram кнопки клиента («Закрыть», «свернуть», «···») лежат
+     ПОВЕРХ страницы, внутри вьюпорта, и env(safe-area-inset-*) про них
+     не знает. Их размеры отдаёт сам Telegram в переменных --tg-*, которые
+     выставляет вендоренный SDK (см. lib/telegramViewport). Пока SDK не
+     загрузился, переменные пусты и запасные нули дают прежнюю раскладку.
+
+     --tg-safe-area-inset-top — вырез/статус-бар устройства,
+     --tg-content-safe-area-inset-top — собственная шапка Telegram. */
+  .tg-miniapp .layout-root {
+    /* 100vh в мини-аппе врёт: реальную высоту знает только клиент */
+    height: var(--tg-viewport-stable-height, 100vh);
+  }
+
+  .tg-miniapp .layout-header {
+    padding-top: calc(
+      var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)
+    );
+    padding-left: calc(1rem + var(--tg-safe-area-inset-left, 0px));
+    padding-right: calc(1rem + var(--tg-safe-area-inset-right, 0px));
+    height: auto;
+    min-height: 4rem;
+  }
+
+  .tg-miniapp .layout-sidebar {
+    padding-top: calc(
+      var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)
+    );
+    padding-bottom: var(--tg-safe-area-inset-bottom, 0px);
+  }
+
+  .tg-miniapp .layout-main-bg {
+    padding-bottom: var(--tg-safe-area-inset-bottom, 0px);
+  }
+
   /* Hide scrollbar but keep scroll functionality */
   .no-scrollbar {
     -ms-overflow-style: none;
@@ -1090,52 +1125,6 @@
 /* Light theme: scrollbar track */
 [data-mode="light"] ::-webkit-scrollbar-track {
   background: var(--surface-body);
-}
-
-/* ====== Leaflet Map Popup ====== */
-
-/* Dark theme (default): dark popup background */
-.leaflet-popup-content-wrapper {
-  background: var(--surface-card) !important;
-  color: var(--text-body) !important;
-  border-radius: var(--radius) !important;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4) !important;
-  border: 1px solid hsl(var(--border)) !important;
-}
-
-.leaflet-popup-tip {
-  background: var(--surface-card) !important;
-}
-
-.leaflet-popup-close-button {
-  color: var(--text-body) !important;
-}
-
-.leaflet-popup-close-button:hover {
-  color: hsl(var(--primary)) !important;
-}
-
-/* Light theme popup overrides */
-[data-mode="light"] .leaflet-popup-content-wrapper {
-  background: #ffffff !important;
-  color: #1e293b !important;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1) !important;
-  border: 1px solid rgba(148, 163, 184, 0.3) !important;
-}
-
-[data-mode="light"] .leaflet-popup-tip {
-  background: #ffffff !important;
-}
-
-/* Leaflet + Tailwind compatibility: prevent Tailwind preflight from
-   breaking tile images and zoom controls */
-.leaflet-container img {
-  max-width: none !important;
-  max-height: none !important;
-}
-
-.leaflet-control-zoom a {
-  text-decoration: none !important;
 }
 
 /* Tabular numbers — align digits in data columns so they don't shift

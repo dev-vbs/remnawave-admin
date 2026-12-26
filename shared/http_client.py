@@ -46,7 +46,10 @@ class BaseHttpClient:
             base_url=self._base_url,
             headers=self._headers,
             timeout=timeout,
-            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            # Простаивающее соединение держим минуту, а не дефолтные 5 с: иначе
+            # почти каждый запрос к панели заново делает DNS, TCP и TLS, и на
+            # сети с потерями каждый из этих шагов добавляет секунды.
+            limits=httpx.Limits(max_keepalive_connections=10, max_connections=20, keepalive_expiry=60.0),
             follow_redirects=True,
         )
 
@@ -89,6 +92,8 @@ class BaseHttpClient:
                 duration_ms = (time.time() - start_time) * 1000
                 response.raise_for_status()
                 log_api_call(method, path, status_code=response.status_code, duration_ms=duration_ms)
+                if not response.content:
+                    return {}
                 return response.json()
 
             except HTTPStatusError as exc:
@@ -127,7 +132,7 @@ class BaseHttpClient:
                 last_exc = exc
                 if attempt < max_retries - 1:
                     delay = 0.5 * (2 ** attempt)
-                    logger.warning("⏳ Timeout %s %s (%d/%d), retry in %.1fs", method, path, attempt + 1, max_retries, delay)
+                    logger.debug("⏳ Timeout %s %s (%d/%d), retry in %.1fs", method, path, attempt + 1, max_retries, delay)
                     await asyncio.sleep(delay)
                 else:
                     log_api_error(method, path, exc)
@@ -137,7 +142,7 @@ class BaseHttpClient:
                 last_exc = exc
                 if attempt < max_retries - 1:
                     delay = 0.5 * (2 ** attempt)
-                    logger.warning("⏳ Network error %s %s (%d/%d), retry in %.1fs", method, path, attempt + 1, max_retries, delay)
+                    logger.debug("⏳ Network error %s %s (%d/%d), retry in %.1fs", method, path, attempt + 1, max_retries, delay)
                     await asyncio.sleep(delay)
                 else:
                     log_api_error(method, path, exc)
@@ -153,7 +158,7 @@ class BaseHttpClient:
                 self._client = self._create_client()
                 if attempt < max_retries - 1:
                     delay = 0.5 * (2 ** attempt)
-                    logger.warning("⏳ Client closed %s %s (%d/%d), recreated, retry in %.1fs", method, path, attempt + 1, max_retries, delay)
+                    logger.debug("⏳ Client closed %s %s (%d/%d), recreated, retry in %.1fs", method, path, attempt + 1, max_retries, delay)
                     await asyncio.sleep(delay)
                 else:
                     log_api_error(method, path, exc)

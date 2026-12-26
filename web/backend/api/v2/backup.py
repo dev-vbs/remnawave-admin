@@ -3,6 +3,7 @@
 Provides database backup/restore, config export/import,
 user import, and backup file management.
 """
+import json
 import logging
 import os
 from typing import List, Optional
@@ -11,7 +12,8 @@ from fastapi import APIRouter, Depends, Request, UploadFile, File
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, field_validator
 
-from web.backend.api.deps import AdminUser, require_permission, require_superadmin
+from web.backend.api.deps import AdminUser, get_client_ip, require_permission, require_superadmin
+from web.backend.core.audit import write_audit_log
 from web.backend.core.errors import api_error, E
 from shared.db_schema import (
     ADMIN_PERMISSIONS_TABLE,
@@ -294,6 +296,10 @@ async def restore_db_backup(
     if not database_url:
         raise api_error(500, E.DB_UNAVAILABLE, "DATABASE_URL not configured")
 
+    # Деструктивная операция обязана оставлять след в логах приложения:
+    # раньше и успех, и провал рестора проходили без единой строки.
+    logger.warning("DATABASE RESTORE requested by %s: file=%s",
+                   admin.username, body.filename)
     try:
         # Safety snapshot before the destructive restore (best-effort — a failed
         # snapshot must not block an intentional restore).
@@ -322,10 +328,15 @@ async def restore_db_backup(
             notes="Database restored",
         )
 
+        logger.warning("DATABASE RESTORE completed: file=%s by %s",
+                       body.filename, admin.username)
         return {"status": "ok", "message": "Database restored successfully"}
     except FileNotFoundError:
+        logger.error("DATABASE RESTORE failed: backup file not found: %s", body.filename)
         raise api_error(404, E.BACKUP_NOT_FOUND)
     except RuntimeError as e:
+        logger.error("DATABASE RESTORE failed: file=%s: %s", body.filename, e,
+                     exc_info=True)
         raise api_error(500, E.BACKUP_RESTORE_FAILED, str(e))
 
 
@@ -669,18 +680,16 @@ async def upload_backup(
     admin: AdminUser = Depends(require_superadmin()),
 ):
     """Upload a backup file (.sql.gz or .json)."""
-    from web.backend.core.backup_service import save_uploaded_file
+    from web.backend.core.backup_service import BackupTooLarge, save_uploaded_file
 
     if not file.filename:
         raise api_error(400, "INVALID_FILENAME")
 
-    content = await file.read()
     max_size = 500 * 1024 * 1024  # 500 MB
-    if len(content) > max_size:
-        raise api_error(400, "FILE_TOO_LARGE", f"Max size: {max_size // 1024 // 1024} MB")
-
     try:
-        result = save_uploaded_file(file.filename, content)
+        result = await save_uploaded_file(file.filename, file.file, max_size)
+    except BackupTooLarge:
+        raise api_error(400, "FILE_TOO_LARGE", f"Max size: {max_size // 1024 // 1024} MB")
     except ValueError as e:
         raise api_error(400, "INVALID_FILE_TYPE", str(e))
     except FileExistsError as e:
@@ -729,23 +738,21 @@ async def send_backup_telegram(
     admin: AdminUser = Depends(require_permission("backups", "view")),
 ):
     """Send a backup file to a Telegram chat/topic. Auto-splits files >49 MB."""
-    from web.backend.core.backup_service import send_backup_to_telegram
-    from web.backend.core.config import get_web_settings
+    from web.backend.core.backup_service import (
+        resolve_backup_tg_destination,
+        send_backup_to_telegram,
+    )
 
-    settings = get_web_settings()
-    chat_id = data.chat_id or settings.notifications_chat_id
+    # Настройки из UI (БД) приоритетнее env — иначе chat_id, заданный в
+    # разделе «Уведомления», здесь не виден и отправка падает NO_CHAT_ID.
+    default_chat, default_topic = resolve_backup_tg_destination()
+    chat_id = data.chat_id or default_chat
     if not chat_id:
-        raise api_error(400, "NO_CHAT_ID", "Specify chat_id or configure NOTIFICATIONS_CHAT_ID")
+        raise api_error(400, "NO_CHAT_ID",
+                        "Specify chat_id or configure notifications_chat_id "
+                        "(UI section «Notifications» or NOTIFICATIONS_CHAT_ID env)")
 
-    # Default to the "Services" topic from settings unless explicitly overridden
-    topic_id = data.topic_id
-    if topic_id is None:
-        topic_raw = settings.get_topic_for("service")
-        if topic_raw:
-            try:
-                topic_id = int(topic_raw)
-            except (TypeError, ValueError):
-                topic_id = None
+    topic_id = data.topic_id if data.topic_id is not None else default_topic
 
     try:
         result = await send_backup_to_telegram(
@@ -759,3 +766,197 @@ async def send_backup_telegram(
     except Exception as e:
         logger.error("Failed to send backup to Telegram: %s", e)
         raise api_error(500, "TELEGRAM_SEND_FAILED", str(e))
+
+
+# ── S3 storage ──────────────────────────────────────────────────
+
+class S3SettingsPayload(BaseModel):
+    endpoint: str = ""
+    bucket: str = ""
+    region: str = "us-east-1"
+    prefix: str = ""
+    path_style: bool = True
+    auto_upload: bool = False
+    keep_count: int = 0
+    # None — ключи не трогаем, пустая строка — стираем, значение — заменяем.
+    access_key: Optional[str] = None
+    secret_key: Optional[str] = None
+
+
+class S3SettingsView(BaseModel):
+    endpoint: str
+    bucket: str
+    region: str
+    prefix: str
+    path_style: bool
+    auto_upload: bool
+    keep_count: int
+    has_credentials: bool
+    access_key_masked: str
+
+
+class S3ObjectItem(BaseModel):
+    key: str
+    filename: str
+    size: int
+    last_modified: str
+
+
+def _mask_key(value: str) -> str:
+    """Хвост ключа, чтобы админ узнал свой, но не прочитал чужой."""
+    if not value:
+        return ""
+    return value[:4] + "…" + value[-4:] if len(value) > 10 else "…" + value[-2:]
+
+
+@router.get("/s3/settings", response_model=S3SettingsView)
+async def get_s3_settings(
+    admin: AdminUser = Depends(require_permission("backups", "view")),
+):
+    """Параметры подключения к хранилищу; секретный ключ наружу не уходит."""
+    from web.backend.core.backup_s3 import load_settings
+
+    s = load_settings()
+    return S3SettingsView(
+        endpoint=s.endpoint,
+        bucket=s.bucket,
+        region=s.region,
+        prefix=s.prefix,
+        path_style=s.path_style,
+        auto_upload=s.auto_upload,
+        keep_count=s.keep_count,
+        has_credentials=bool(s.access_key and s.secret_key),
+        access_key_masked=_mask_key(s.access_key),
+    )
+
+
+@router.put("/s3/settings", response_model=S3SettingsView)
+async def update_s3_settings(
+    data: S3SettingsPayload,
+    request: Request,
+    admin: AdminUser = Depends(require_superadmin()),
+):
+    """Сохранить параметры хранилища и, если переданы, ключи доступа."""
+    from shared.config_service import config_service
+    from web.backend.core.backup_s3 import clear_credentials, save_credentials
+
+    for key, value in (
+        ("backup_s3_endpoint", data.endpoint.strip().rstrip("/")),
+        ("backup_s3_bucket", data.bucket.strip().strip("/")),
+        ("backup_s3_region", data.region.strip() or "us-east-1"),
+        ("backup_s3_prefix", data.prefix.strip().strip("/")),
+        ("backup_s3_path_style", data.path_style),
+        ("backup_s3_auto_upload", data.auto_upload),
+        ("backup_s3_keep_count", max(0, data.keep_count)),
+    ):
+        await config_service.set(key, value)
+
+    creds_changed = False
+    if data.access_key is not None or data.secret_key is not None:
+        access_key = (data.access_key or "").strip()
+        secret_key = (data.secret_key or "").strip()
+        if access_key and secret_key:
+            await save_credentials(access_key, secret_key)
+            creds_changed = True
+        elif not access_key and not secret_key:
+            await clear_credentials()
+            creds_changed = True
+        else:
+            raise api_error(400, E.INVALID_INPUT,
+                            "Access Key и Secret Key задаются вместе")
+
+    await write_audit_log(
+        admin_id=admin.account_id,
+        admin_username=admin.username,
+        action="backup.s3_settings_update",
+        resource="backups",
+        details=json.dumps({
+            "endpoint": data.endpoint, "bucket": data.bucket, "region": data.region,
+            "prefix": data.prefix, "path_style": data.path_style,
+            "auto_upload": data.auto_upload, "keep_count": data.keep_count,
+            "credentials_changed": creds_changed,
+        }),
+        ip_address=get_client_ip(request),
+    )
+    return await get_s3_settings(admin=admin)
+
+
+@router.post("/s3/test")
+async def test_s3_connection(
+    admin: AdminUser = Depends(require_permission("backups", "create")),
+):
+    """Проверить доступ к бакету — листинг одного объекта."""
+    from web.backend.core.backup_s3 import S3Error, test_connection
+
+    try:
+        return await test_connection()
+    except S3Error as e:
+        raise api_error(400, E.BACKUP_S3_FAILED, str(e))
+
+
+@router.post("/s3/upload/{filename}")
+async def upload_backup_to_s3(
+    filename: str,
+    request: Request,
+    admin: AdminUser = Depends(require_permission("backups", "create")),
+):
+    """Отправить конкретный файл бэкапа в хранилище."""
+    from web.backend.core.backup_s3 import S3Error, upload_backup
+
+    try:
+        _reject_path_traversal(filename)
+    except ValueError as e:
+        raise api_error(400, E.INVALID_INPUT, str(e))
+
+    try:
+        result = await upload_backup(filename)
+    except S3Error as e:
+        raise api_error(400, E.BACKUP_S3_FAILED, str(e))
+
+    await write_audit_log(
+        admin_id=admin.account_id,
+        admin_username=admin.username,
+        action="backup.s3_upload",
+        resource="backups",
+        resource_id=filename,
+        details=json.dumps({"key": result["key"], "size": result["size"]}),
+        ip_address=get_client_ip(request),
+    )
+    return result
+
+
+@router.get("/s3/objects", response_model=List[S3ObjectItem])
+async def list_s3_objects(
+    admin: AdminUser = Depends(require_permission("backups", "view")),
+):
+    """Что уже лежит в бакете под нашим префиксом."""
+    from web.backend.core.backup_s3 import S3Error, list_objects
+
+    try:
+        return await list_objects()
+    except S3Error as e:
+        raise api_error(400, E.BACKUP_S3_FAILED, str(e))
+
+
+@router.delete("/s3/objects/{key:path}", status_code=204)
+async def delete_s3_object(
+    key: str,
+    request: Request,
+    admin: AdminUser = Depends(require_permission("backups", "delete")),
+):
+    """Удалить объект из бакета."""
+    from web.backend.core.backup_s3 import S3Error, delete_object
+
+    try:
+        await delete_object(key)
+    except S3Error as e:
+        raise api_error(400, E.BACKUP_S3_FAILED, str(e))
+
+    await write_audit_log(
+        admin_id=admin.account_id,
+        admin_username=admin.username,
+        action="backup.s3_delete",
+        resource="backups",
+        resource_id=key,
+        ip_address=get_client_ip(request),
+    )

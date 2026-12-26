@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next'
 import { useCallback } from 'react'
 import i18n from '../i18n'
+import { getDisplayTimeZone, useDisplayTimeZone } from './timezone'
 
 /**
  * Get current locale string based on i18n language.
@@ -10,14 +11,28 @@ export function getLocale(): string {
 }
 
 /**
+ * Дата из API как Date. Бэкенд может отдавать ISO без таймзоны (naive UTC) —
+ * JS парсит такое как ЛОКАЛЬНОЕ время, и всё, что показано или посчитано от
+ * такой строки, врёт на часовой пояс браузера. Явное смещение не трогаем.
+ */
+export function parseApiDate(dateStr: string): Date {
+  const normalized =
+    /T\d{2}:\d{2}/.test(dateStr) && !/(?:Z|[+-]\d{2}:?\d{2})$/.test(dateStr)
+      ? `${dateStr}Z`
+      : dateStr
+  return new Date(normalized)
+}
+
+/**
  * Standalone date formatter — for use outside React components (helpers, utils).
  * For React components, prefer the `useFormatters` hook.
  */
 export function formatDateUtil(dateStr: string | null | undefined): string {
   if (!dateStr) return '—'
-  const d = new Date(dateStr)
+  const d = parseApiDate(dateStr)
   if (isNaN(d.getTime())) return '—'
   return d.toLocaleString(getLocale(), {
+    timeZone: getDisplayTimeZone(),
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
@@ -31,9 +46,9 @@ export function formatDateUtil(dateStr: string | null | undefined): string {
  */
 export function formatDateShortUtil(dateStr: string | null | undefined): string {
   if (!dateStr) return '—'
-  const d = new Date(dateStr)
+  const d = parseApiDate(dateStr)
   if (isNaN(d.getTime())) return '—'
-  return d.toLocaleDateString(getLocale())
+  return d.toLocaleDateString(getLocale(), { timeZone: getDisplayTimeZone() })
 }
 
 /**
@@ -42,13 +57,16 @@ export function formatDateShortUtil(dateStr: string | null | undefined): string 
 export function useFormatters() {
   const { t, i18n } = useTranslation()
   const locale = (i18n.language || '').toLowerCase().startsWith('ru') ? 'ru-RU' : 'en-US'
+  // Время показываем в зоне панели, а не браузера; смена зоны перерисует компонент
+  const timeZone = useDisplayTimeZone()
 
   const formatDate = useCallback(
     (dateStr: string | null | undefined) => {
       if (!dateStr) return '—'
-      const d = new Date(dateStr)
+      const d = parseApiDate(dateStr)
       if (isNaN(d.getTime())) return '—'
       return d.toLocaleString(locale, {
+        timeZone,
         day: '2-digit',
         month: '2-digit',
         year: 'numeric',
@@ -56,24 +74,25 @@ export function useFormatters() {
         minute: '2-digit',
       })
     },
-    [locale],
+    [locale, timeZone],
   )
 
   const formatDateShort = useCallback(
     (dateStr: string | null | undefined) => {
       if (!dateStr) return '—'
-      const d = new Date(dateStr)
+      const d = parseApiDate(dateStr)
       if (isNaN(d.getTime())) return '—'
-      return d.toLocaleDateString(locale)
+      return d.toLocaleDateString(locale, { timeZone })
     },
-    [locale],
+    [locale, timeZone],
   )
 
   const formatTimeAgo = useCallback(
     (dateStr: string): string => {
-      const date = new Date(dateStr)
+      const date = parseApiDate(dateStr)
       const now = new Date()
-      const diffMs = now.getTime() - date.getTime()
+      // лёгкий рассинхрон часов сервера/клиента не должен давать «из будущего»
+      const diffMs = Math.max(0, now.getTime() - date.getTime())
       const diffSec = Math.floor(diffMs / 1000)
       const diffMin = Math.floor(diffSec / 60)
       const diffHour = Math.floor(diffMin / 60)
@@ -82,7 +101,7 @@ export function useFormatters() {
       if (diffSec < 60) return t('common.justNow')
       if (diffMin < 60) return t('common.minutesAgo', { count: diffMin })
       if (diffHour < 24) return t('common.hoursAgo', { count: diffHour })
-      if (diffDay < 7) return t('common.daysAgo', { count: diffDay })
+      if (diffDay < 30) return t('common.daysAgo', { count: diffDay })
       return formatDateShort(dateStr)
     },
     [t, formatDateShort],
@@ -105,8 +124,9 @@ export function useFormatters() {
         t('common.bytes.mb'),
         t('common.bytes.gb'),
         t('common.bytes.tb'),
+        t('common.bytes.pb'),
       ]
-      const i = Math.floor(Math.log(bytes) / Math.log(k))
+      const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1)
       const value = bytes / Math.pow(k, i)
       return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 2 }).format(value)} ${sizes[i]}`
     },
@@ -123,7 +143,7 @@ export function useFormatters() {
         t('common.speed.mbps'),
         t('common.speed.gbps'),
       ]
-      const i = Math.floor(Math.log(bytesPerSec) / Math.log(k))
+      const i = Math.min(Math.floor(Math.log(bytesPerSec) / Math.log(k)), sizes.length - 1)
       const value = bytesPerSec / Math.pow(k, i)
       return `${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(value)} ${sizes[i]}`
     },
@@ -151,5 +171,6 @@ export function useFormatters() {
     formatSpeed,
     formatCurrency,
     locale,
+    timeZone,
   }
 }

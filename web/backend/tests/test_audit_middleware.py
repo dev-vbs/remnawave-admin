@@ -127,27 +127,49 @@ class TestBuildDetails:
 
 
 class TestExtractToken:
-    """Tests for JWT extraction from Authorization header."""
+    """Tests for JWT extraction from the Authorization header or cookie."""
 
     def test_bearer_token(self):
         req = MagicMock()
         req.headers = {"authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.test"}
+        req.cookies = {}
         assert _extract_token(req) == "eyJhbGciOiJIUzI1NiJ9.test"
 
     def test_bearer_case_insensitive(self):
         req = MagicMock()
         req.headers = {"authorization": "bearer my-token"}
+        req.cookies = {}
         assert _extract_token(req) == "my-token"
 
     def test_no_authorization_header(self):
         req = MagicMock()
         req.headers = {}
+        req.cookies = {}
         assert _extract_token(req) is None
 
     def test_wrong_scheme(self):
         req = MagicMock()
         req.headers = {"authorization": "Basic dXNlcjpwYXNz"}
+        req.cookies = {}
         assert _extract_token(req) is None
+
+    def test_session_cookie_used_when_header_absent(self):
+        """Веб-фронт живёт на httpOnly-cookie: без этого автор действия
+        терялся и аудит писал «unknown» (#261)."""
+        from web.backend.core.auth_cookies import ACCESS_COOKIE
+
+        req = MagicMock()
+        req.headers = {}
+        req.cookies = {ACCESS_COOKIE: "cookie-token"}
+        assert _extract_token(req) == "cookie-token"
+
+    def test_header_wins_over_cookie(self):
+        from web.backend.core.auth_cookies import ACCESS_COOKIE
+
+        req = MagicMock()
+        req.headers = {"authorization": "Bearer header-token"}
+        req.cookies = {ACCESS_COOKIE: "cookie-token"}
+        assert _extract_token(req) == "header-token"
 
 
 # ── Middleware dispatch tests ─────────────────────────────────
@@ -178,3 +200,36 @@ class TestAuditMiddlewareDispatch:
         # POST /api/v2/auth/password is in _SKIP_DUPLICATES as (auth, login)
         resp = await client.post("/api/v2/auth/password", json={"username": "a", "password": "b"})
         mock_write.assert_not_called()
+
+
+# ── Дубли с обработчиками ─────────────────────────────────────
+
+
+class TestHandlerLoggedSkip:
+    """Обработчики /api/v2 пишут аудит сами — мидлварь не пишет копию."""
+
+    def test_v2_user_delete_skipped(self):
+        from web.backend.core.audit_middleware import _logged_by_handler
+        assert _logged_by_handler("/api/v2/users/abc", "users", "delete")
+
+    def test_v2_setting_update_skipped(self):
+        from web.backend.core.audit_middleware import _logged_by_handler
+        assert _logged_by_handler("/api/v2/settings/finance_bedolaga_deposits_enabled", "settings", "update")
+
+    def test_sync_hwid_still_logged(self):
+        from web.backend.core.audit_middleware import _logged_by_handler
+        assert not _logged_by_handler("/api/v2/users/abc/sync-hwid-devices", "users", "sync_hwid")
+
+    def test_v3_still_logged(self):
+        from web.backend.core.audit_middleware import _logged_by_handler
+        assert not _logged_by_handler("/api/v3/users/abc", "users", "delete")
+
+    def test_api_keys_still_logged(self):
+        from web.backend.core.audit_middleware import _logged_by_handler
+        assert not _logged_by_handler("/api/v2/api-keys", "api_keys", "create")
+
+
+def test_like_escapes_wildcards():
+    from web.backend.core.audit import _like
+    assert _like("reset_traffic") == "reset\_traffic"
+    assert _like("100%") == "100\%"

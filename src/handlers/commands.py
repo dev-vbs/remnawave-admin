@@ -2,7 +2,7 @@
 from aiogram import F, Router
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import Message
+from aiogram.types import InlineKeyboardMarkup, Message
 from aiogram.utils.i18n import gettext as _
 
 from src.handlers.common import _not_admin, _send_clean_message
@@ -10,7 +10,7 @@ from src.handlers.state import LAST_BOT_MESSAGES, LAST_BOT_MESSAGES_LOCK, PENDIN
 from src.keyboards.billing_menu import billing_menu_keyboard
 from src.keyboards.billing_nodes_menu import billing_nodes_menu_keyboard
 from src.keyboards.hosts_menu import hosts_menu_keyboard
-from src.keyboards.main_menu import bulk_menu_keyboard, main_menu_keyboard, nodes_menu_keyboard, resources_menu_keyboard, system_menu_keyboard
+from src.keyboards.main_menu import bulk_menu_keyboard, main_menu_keyboard, nodes_menu_keyboard, panel_web_app_button, resources_menu_keyboard, system_menu_keyboard
 from src.keyboards.providers_menu import providers_menu_keyboard
 from src.keyboards.stats_menu import stats_menu_keyboard
 from src.utils.auth import BotAdmin
@@ -82,7 +82,7 @@ async def handle_pending(message: Message, state: FSMContext, admin: BotAdmin) -
     from shared.logger import logger
     in_pending = user_id in PENDING_INPUT
 
-    logger.info(
+    logger.debug(
         "handle_pending: user_id=%s in_PENDING_INPUT=%s text='%s'",
         user_id, in_pending, message.text[:50] if message.text else None
     )
@@ -91,7 +91,7 @@ async def handle_pending(message: Message, state: FSMContext, admin: BotAdmin) -
         # Если это не ожидаемый ввод и нет FSM состояния, удаляем сообщение
         from src.handlers.common import _cleanup_message
         import asyncio
-        logger.info("handle_pending: deleting message - not in PENDING_INPUT and no FSM state")
+        logger.debug("handle_pending: deleting message - not in PENDING_INPUT and no FSM state")
         asyncio.create_task(_cleanup_message(message, delay=0.0))
         return
     
@@ -102,7 +102,7 @@ async def handle_pending(message: Message, state: FSMContext, admin: BotAdmin) -
         logger.warning("handle_pending: user_id=%s in PENDING_INPUT but ctx is None", user_id)
         return
     action = ctx.get("action")
-    logger.info("handle_pending: processing action=%s", action)
+    logger.debug("handle_pending: processing action=%s", action)
     if action == "user_search":
         await _handle_user_search_input(message, ctx, admin=admin)
     elif action == "subs_search":
@@ -139,6 +139,30 @@ async def handle_pending(message: Message, state: FSMContext, admin: BotAdmin) -
         await handle_block_ip_add(message, ctx)
     else:
         await _send_clean_message(message, _("errors.generic"))
+
+
+@router.message(Command("panel"))
+async def cmd_panel(message: Message) -> None:
+    """Открыть веб-панель как Telegram Mini App (вход выполняется автоматически)."""
+    if await _not_admin(message):
+        return
+
+    # Telegram принимает WebApp-кнопки только в приватных чатах, поэтому
+    # причины отказа разные — и сообщение должно называть настоящую.
+    if message.chat.type != "private":
+        await _send_clean_message(message, _("bot.panel_private_only"))
+        return
+
+    button = panel_web_app_button()
+    if button is None:
+        await _send_clean_message(message, _("bot.panel_url_not_set"))
+        return
+
+    await _send_clean_message(
+        message,
+        _("bot.panel_open_hint"),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
+    )
 
 
 @router.message(Command("help"))

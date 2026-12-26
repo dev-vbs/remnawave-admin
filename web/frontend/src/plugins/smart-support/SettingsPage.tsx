@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, Bot, Save, Sliders } from '@/components/brand/icons'
+import { ArrowLeft, Bot, ChevronDown, ChevronUp, Save, Sliders } from '@/components/brand/icons'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
@@ -10,18 +10,22 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 
-import LicenseBanner from './LicenseBanner'
+import LicenseBanner from '@/components/plugins/license'
 import {
   asLicenseError,
   fetchAISettings,
   fetchAIStatus,
   fetchSettings,
-  resetAICooldown,
   updateAISettings,
   updateSettings,
 } from './api'
 import { CardSkeleton, Skeleton } from './primitives'
-import type { AISettingsIn, ThresholdSettings } from './types'
+import type {
+  AIProviderName,
+  AIProviderStatus,
+  AISettingsIn,
+  ThresholdSettings,
+} from './types'
 
 /**
  * /plugins/smart-support/settings — operator-tunable thresholds.
@@ -178,10 +182,24 @@ export default function SettingsPage() {
 }
 
 
+/** Как провайдер называется у себя дома — сюда оператор и пойдёт за ключом. */
+const PROVIDER_LABELS: Record<AIProviderName, string> = {
+  gemini: 'Google Gemini',
+  groq: 'Groq',
+  openrouter: 'OpenRouter',
+  anthropic: 'Anthropic Claude',
+}
+
 /**
- * AI configuration block. Lives inside SettingsPage (separate save
- * button — the AI keys are sensitive and we don't want to bundle them
- * into the threshold-save flow).
+ * Блок ИИ: ключи оператора, порядок фолбэка и готовность провайдеров.
+ *
+ * Тумблеры и порядок сохраняются сразу — это один щелчок и его результат
+ * виден. Ключи и модели ждут кнопки «Сохранить»: ключ вставляют целиком,
+ * и промежуточные состояния поля отправлять нельзя.
+ *
+ * Поле ключа всегда пустое: сервер его не возвращает. Пустое поле значит
+ * «оставить как есть», а стереть можно кнопкой рядом — иначе очистка
+ * была бы неотличима от «я просто не трогал».
  */
 function AISettingsSection() {
   const { t } = useTranslation()
@@ -199,25 +217,28 @@ function AISettingsSection() {
     queryFn: fetchAIStatus,
     retry: false,
     staleTime: 10_000,
-    refetchInterval: 30_000,
+    refetchInterval: 60_000,
   })
 
-  const [draft, setDraft] = useState<AISettingsIn>({})
-  const [chainText, setChainText] = useState('')
+  const [keys, setKeys] = useState<Record<string, string>>({})
+  const [models, setModels] = useState<Record<string, string>>({})
+  const [modelsTouched, setModelsTouched] = useState(false)
 
   useEffect(() => {
-    if (data) {
-      setChainText(data.provider_chain.join(', '))
+    if (data && !modelsTouched) {
+      setModels(
+        Object.fromEntries(data.providers.map((p) => [p.provider, p.model ?? ''])),
+      )
     }
-  }, [data])
+  }, [data, modelsTouched])
 
   const mutation = useMutation({
     mutationFn: (patch: AISettingsIn) => updateAISettings(patch),
     onSuccess: (fresh) => {
       qc.setQueryData(['smart-support-ai-settings'], fresh)
       qc.invalidateQueries({ queryKey: ['smart-support-ai-status'] })
-      setDraft({})
-      setChainText(fresh.provider_chain.join(', '))
+      setKeys({})
+      setModelsTouched(false)
       toast.success(t('plugins.smart_support.settings.saved'))
     },
     onError: () => {
@@ -233,197 +254,207 @@ function AISettingsSection() {
     )
   }
 
-  const onSave = () => {
-    const patch: AISettingsIn = { ...draft }
-    const chain = chainText
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0)
-    if (
-      JSON.stringify(chain) !== JSON.stringify(data.provider_chain) &&
-      chain.every((p) => ['gemini', 'groq', 'openrouter'].includes(p))
-    ) {
-      patch.provider_chain = chain
-    }
-    mutation.mutate(patch)
+  const chain = data.provider_chain
+  const byProvider = new Map(data.providers.map((p) => [p.provider, p]))
+  const statusOf = new Map((status?.providers ?? []).map((s) => [s.provider, s]))
+  const dirty = Object.keys(keys).length > 0 || modelsTouched
+
+  const move = (provider: AIProviderName, delta: number) => {
+    const from = chain.indexOf(provider)
+    const to = from + delta
+    if (from < 0 || to < 0 || to >= chain.length) return
+    const next = [...chain]
+    next.splice(from, 1)
+    next.splice(to, 0, provider)
+    mutation.mutate({ provider_chain: next })
   }
 
-  const setKey = (k: keyof AISettingsIn, v: string | boolean) => {
-    setDraft((d) => ({ ...d, [k]: v as never }))
+  const save = () => {
+    const patch: AISettingsIn = {}
+    if (Object.keys(keys).length > 0) patch.keys = keys
+    if (modelsTouched) patch.models = models
+    if (Object.keys(patch).length > 0) mutation.mutate(patch)
   }
 
   return (
     <div className="glass-card p-5 space-y-4">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Bot className="w-4 h-4 text-cyan-400" />
-          <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
-            {t('plugins.smart_support.settings.sections.ai')}
-          </h2>
-        </div>
-        <Button onClick={onSave} disabled={mutation.isPending} variant="outline" size="sm">
-          <Save className="w-4 h-4 mr-2" />
-          {t('plugins.smart_support.settings.save')}
-        </Button>
+      <div className="flex items-center gap-2">
+        <Bot className="w-4 h-4 text-cyan-400" />
+        <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
+          {t('plugins.smart_support.settings.sections.ai')}
+        </h2>
       </div>
+
+      <p className="text-xs text-dark-400">{t('plugins.smart_support.settings.ai.own_key_hint')}</p>
 
       <div className="flex items-center gap-3">
         <Switch
           id="ai-enabled"
-          checked={draft.enabled ?? data.enabled}
-          onCheckedChange={(v) => setKey('enabled', v)}
+          checked={data.enabled}
+          disabled={mutation.isPending}
+          onCheckedChange={(v) => mutation.mutate({ enabled: v })}
         />
         <Label htmlFor="ai-enabled" className="text-sm text-white">
           {t('plugins.smart_support.settings.ai.enabled')}
         </Label>
       </div>
 
-      <div className="space-y-1.5">
-        <Label className="text-xs text-dark-300">
-          {t('plugins.smart_support.settings.ai.chain')}
-        </Label>
-        <Input
-          value={chainText}
-          onChange={(e) => setChainText(e.target.value)}
-          placeholder="gemini, groq, openrouter"
-          className="h-9 font-mono text-xs"
-        />
-        <p className="text-[11px] text-dark-400">
+      {data.enabled && !status?.configured && (
+        <p className="text-xs text-amber-300">
+          {t('plugins.smart_support.settings.ai.no_keys_warning')}
+        </p>
+      )}
+
+      <div className="space-y-2">
+        <p className="text-[11px] uppercase tracking-wider text-dark-400">
           {t('plugins.smart_support.settings.ai.chain_hint')}
         </p>
-      </div>
 
-      <div className="grid gap-4 sm:grid-cols-2">
-        <ProviderKeyField
-          provider="gemini"
-          isSet={data.gemini_key_set}
-          value={draft.gemini_api_key}
-          onChange={(v) => setKey('gemini_api_key', v)}
-          model={draft.gemini_model ?? data.gemini_model ?? ''}
-          onModelChange={(v) => setKey('gemini_model', v)}
-        />
-        <ProviderKeyField
-          provider="groq"
-          isSet={data.groq_key_set}
-          value={draft.groq_api_key}
-          onChange={(v) => setKey('groq_api_key', v)}
-          model={draft.groq_model ?? data.groq_model ?? ''}
-          onModelChange={(v) => setKey('groq_model', v)}
-        />
-        <ProviderKeyField
-          provider="openrouter"
-          isSet={data.openrouter_key_set}
-          value={draft.openrouter_api_key}
-          onChange={(v) => setKey('openrouter_api_key', v)}
-          model={draft.openrouter_model ?? data.openrouter_model ?? ''}
-          onModelChange={(v) => setKey('openrouter_model', v)}
-        />
-      </div>
-
-      {status && status.chain.length > 0 && (
-        <div className="rounded-lg border border-[var(--glass-border)] p-3">
-          <div className="flex items-center justify-between mb-2">
-            <div className="text-[11px] uppercase tracking-wider text-dark-400">
-              {t('plugins.smart_support.settings.ai.status_title')}
-            </div>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  await resetAICooldown()
-                  qc.invalidateQueries({ queryKey: ['smart-support-ai-status'] })
-                  toast.success(t('plugins.smart_support.settings.ai.cooldown_reset'))
-                } catch {
-                  toast.error(t('plugins.smart_support.settings.save_error'))
-                }
-              }}
-              className="text-[10px] uppercase tracking-wider text-dark-300 hover:text-white transition-colors"
+        {chain.map((provider, idx) => {
+          const settings = byProvider.get(provider)
+          const state = statusOf.get(provider)
+          return (
+            <div
+              key={provider}
+              className="rounded-lg border border-[var(--glass-border)] p-3 space-y-2"
             >
-              {t('plugins.smart_support.settings.ai.reset_cooldown')}
-            </button>
-          </div>
-          <ul className="space-y-2">
-            {status.chain.map((s) => (
-              <li key={s.name} className="text-xs">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-white font-mono">{s.name}</span>
-                  <span
-                    className={
-                      s.available ? 'text-emerald-400 shrink-0' : 'text-amber-400 shrink-0'
-                    }
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-mono text-dark-400">{idx + 1}</span>
+                <span className="text-sm text-white flex-1">{PROVIDER_LABELS[provider]}</span>
+                <ProviderBadge state={state} />
+                <div className="flex items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-6 w-6"
+                    disabled={idx === 0 || mutation.isPending}
+                    onClick={() => move(provider, -1)}
+                    aria-label={t('plugins.smart_support.settings.ai.move_up')}
                   >
-                    {s.available
-                      ? t('plugins.smart_support.settings.ai.status_ok')
-                      : t('plugins.smart_support.settings.ai.status_cooldown', {
-                          seconds: s.cooldown_seconds_remaining,
-                        })}
-                  </span>
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="h-6 w-6"
+                    disabled={idx === chain.length - 1 || mutation.isPending}
+                    onClick={() => move(provider, 1)}
+                    aria-label={t('plugins.smart_support.settings.ai.move_down')}
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </Button>
                 </div>
-                {s.last_error && (
-                  <div className="mt-0.5 text-[11px] text-dark-300 break-all">
-                    {s.last_error}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="space-y-1">
+                  <Label className="text-[11px] text-dark-300">
+                    {t('plugins.smart_support.settings.ai.key')}
+                  </Label>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      value={keys[provider] ?? ''}
+                      placeholder={
+                        settings?.key_set
+                          ? t('plugins.smart_support.settings.ai.key_set')
+                          : t('plugins.smart_support.settings.ai.key_empty')
+                      }
+                      onChange={(e) => setKeys((prev) => ({ ...prev, [provider]: e.target.value }))}
+                      className="h-8 text-xs"
+                    />
+                    {settings?.key_set && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 px-2 text-xs text-dark-300 hover:text-red-300"
+                        disabled={mutation.isPending}
+                        onClick={() => mutation.mutate({ keys: { [provider]: '' } })}
+                      >
+                        {t('plugins.smart_support.settings.ai.clear')}
+                      </Button>
+                    )}
                   </div>
-                )}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-[11px] text-dark-300">
+                    {t('plugins.smart_support.settings.ai.model')}
+                  </Label>
+                  <Input
+                    value={models[provider] ?? ''}
+                    placeholder={t('plugins.smart_support.settings.ai.model_default')}
+                    onChange={(e) => {
+                      setModelsTouched(true)
+                      setModels((prev) => ({ ...prev, [provider]: e.target.value }))
+                    }}
+                    className="h-8 text-xs"
+                  />
+                </div>
+              </div>
+
+              {state?.last_error && (
+                <p className="text-[11px] text-dark-400 truncate" title={state.last_error}>
+                  {state.last_error}
+                </p>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      <div className="flex items-center gap-3">
+        <Switch
+          id="ai-outage-lookup"
+          checked={data.outage_lookup_enabled}
+          disabled={mutation.isPending}
+          onCheckedChange={(v) => mutation.mutate({ outage_lookup_enabled: v })}
+        />
+        <Label htmlFor="ai-outage-lookup" className="text-sm text-white">
+          {t('plugins.smart_support.settings.ai.outage_lookup')}
+        </Label>
+      </div>
+      <p className="text-xs text-dark-400">
+        {t('plugins.smart_support.settings.ai.outage_hint')}
+      </p>
+
+      <div className="flex justify-end">
+        <Button size="sm" onClick={save} disabled={!dirty || mutation.isPending}>
+          <Save className="w-3.5 h-3.5 mr-1.5" />
+          {t('plugins.smart_support.settings.save')}
+        </Button>
+      </div>
     </div>
   )
 }
 
-
-function ProviderKeyField({
-  provider,
-  isSet,
-  value,
-  onChange,
-  model,
-  onModelChange,
-}: {
-  provider: 'gemini' | 'groq' | 'openrouter'
-  isSet: boolean
-  value: string | undefined
-  onChange: (v: string) => void
-  model: string
-  onModelChange: (v: string) => void
-}) {
+/** Готов / нет ключа / пауза после отказа — одним чипом. */
+function ProviderBadge({ state }: { state?: AIProviderStatus }) {
   const { t } = useTranslation()
+  if (!state || !state.configured) {
+    return (
+      <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-[var(--glass-bg)] text-dark-300">
+        {t('plugins.smart_support.settings.ai.state.no_key')}
+      </span>
+    )
+  }
+  if (state.available) {
+    return (
+      <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+        {t('plugins.smart_support.settings.ai.state.ready')}
+      </span>
+    )
+  }
   return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between">
-        <Label className="text-xs text-dark-300">
-          {t(`plugins.smart_support.settings.ai.providers.${provider}.label`)}
-        </Label>
-        {isSet && (
-          <span className="text-[10px] uppercase tracking-wider text-emerald-400">
-            {t('plugins.smart_support.settings.ai.key_set')}
-          </span>
-        )}
-      </div>
-      <Input
-        type="password"
-        value={value ?? ''}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={
-          isSet
-            ? t('plugins.smart_support.settings.ai.key_placeholder_set')
-            : t('plugins.smart_support.settings.ai.key_placeholder_empty')
-        }
-        className="h-9 font-mono text-xs"
-        autoComplete="new-password"
-      />
-      <Input
-        type="text"
-        value={model}
-        onChange={(e) => onModelChange(e.target.value)}
-        placeholder={t(
-          `plugins.smart_support.settings.ai.providers.${provider}.model_placeholder`,
-        )}
-        className="h-9 text-xs"
-      />
-    </div>
+    <span
+      className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300"
+      title={state.last_error ?? undefined}
+    >
+      {t('plugins.smart_support.settings.ai.state.cooldown', {
+        n: state.cooldown_seconds_remaining,
+      })}
+    </span>
   )
 }
 

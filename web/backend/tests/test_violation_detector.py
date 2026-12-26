@@ -10,7 +10,7 @@
 
 Это первые unit-тесты детектора в проекте (раньше их не было вообще).
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
 import pytest
@@ -51,11 +51,15 @@ def make_detector(geo_map, recent_violations=3):
     return IntelligentViolationDetector(db, monitor, geoip_service=FakeGeoip(geo_map))
 
 
-def conn(ip, sec_ago=480, ua=None):
-    """ActiveConnection. sec_ago=480 (8 мин) — для temporal даёт максимум overlap-скора."""
+def conn(ip, sec_ago=480, ua=None, seen_sec_ago=None):
+    """ActiveConnection. sec_ago=480 (8 мин) — для temporal даёт максимум overlap-скора.
+
+    seen_sec_ago — последняя активность по логу (карта коллектора); с ней
+    одновременность считается по активности, а не по стартам."""
     c = ActiveConnection(
         connection_id=1, user_uuid="u", ip_address=ip, node_uuid="n",
         connected_at=datetime.utcnow() - timedelta(seconds=sec_ago), device_info=None,
+        last_seen_at=None if seen_sec_ago is None else datetime.utcnow() - timedelta(seconds=seen_sec_ago),
     )
     if ua is not None:
         c.user_agent = ua  # коллектор такого не пишет — для проверки device-анализатора
@@ -185,6 +189,178 @@ async def test_hwid_below_hard_block_accounts_stays_temp_block():
     assert res.breakdown["hwid"].max_accounts_per_hwid == 4
     assert 80.0 <= res.total < 95.0
     assert res.recommended_action.value != "hard_block"
+
+
+@pytest.mark.asyncio
+async def test_hwid_email_grouping_keeps_multitariff_clean():
+    """Мультитариф без Telegram: две подписки одного email на общем устройстве — это
+    ОДИН аккаунт, нарушения быть не должно. До группировки по email каждый UUID без
+    telegram_id считался отдельным аккаунтом, и легальный апгрейд выглядел как
+    кросс-аккаунт."""
+    geo_map = {"1.1.1.1": meta("1.1.1.1", country_code="RU", asn=1, asn_org="ISP",
+                               connection_type="residential")}
+    shared = [{
+        "hwid": "HW1", "self_telegram_id": None, "self_email": "Dacx@Mail.Ru",
+        "self_is_trial": False, "self_is_active": True,
+        "other_users": [
+            {"uuid": "U1", "telegram_id": None, "email": "dacx@mail.ru", "username": "dacx-trial",
+             "status": "EXPIRED", "is_trial": True, "is_active": False},
+        ],
+    }]
+    det = make_detector(geo_map, recent_violations=0)
+    res = await run_check(det, [conn("1.1.1.1", 60)], shared=shared)
+    assert res.breakdown["hwid"].max_accounts_per_hwid == 1
+    assert res.breakdown["hwid"].score == 0.0
+
+
+@pytest.mark.asyncio
+async def test_hwid_parallel_active_trials_hard_blocks():
+    """Два РАЗНЫХ аккаунта с живым триалом на одном устройстве -> extreme abuse,
+    hard_block. Порога по числу аккаунтов (дефолт 2) двух аккаунтов не хватает —
+    срабатывает именно триальная проверка."""
+    geo_map = {"1.1.1.1": meta("1.1.1.1", country_code="RU", asn=1, asn_org="ISP",
+                               connection_type="residential")}
+    shared = [{
+        "hwid": "HW1", "self_telegram_id": 7948421388, "self_email": None,
+        "self_is_trial": True, "self_is_active": True,
+        "other_users": [
+            {"uuid": "U1", "telegram_id": 6283030269, "email": None, "username": "trial2",
+             "status": "ACTIVE", "is_trial": True, "is_active": True},
+        ],
+    }]
+    det = make_detector(geo_map, recent_violations=0)
+    res = await run_check(det, [conn("1.1.1.1", 60)], shared=shared)
+    assert res.breakdown["hwid"].max_active_trials_per_hwid == 2
+    assert res.breakdown["hwid"].max_accounts_per_hwid == 2
+    assert res.total == 100.0
+    assert res.recommended_action.value == "hard_block"
+    # Ровно одна строка: анализатор и детектор формулируют находку одинаково,
+    # дедупликация причин схлопывает их в одну — админ не должен видеть дубль
+    assert len([r for r in res.reasons if "активным триалом" in r]) == 1
+
+
+@pytest.mark.asyncio
+async def test_hwid_trial_abuse_collects_accomplices():
+    """В соучастники попадают только чужие подписки с ЖИВЫМ триалом на том же HWID:
+    их блокируют вместе с проверяемым, иначе связка остаётся рабочей. Платный и
+    истёкший аккаунты рядом на устройстве под блокировку не идут."""
+    geo_map = {"1.1.1.1": meta("1.1.1.1", country_code="RU", asn=1, asn_org="ISP",
+                               connection_type="residential")}
+    shared = [{
+        "hwid": "HW1", "self_telegram_id": 100, "self_email": None,
+        "self_is_trial": True, "self_is_active": True,
+        "other_users": [
+            {"uuid": "U-trial", "telegram_id": 201, "email": None, "username": "trial2",
+             "status": "ACTIVE", "is_trial": True, "is_active": True},
+            {"uuid": "U-paid", "telegram_id": 202, "email": None, "username": "payer",
+             "status": "ACTIVE", "is_trial": False, "is_active": True},
+            {"uuid": "U-old", "telegram_id": 203, "email": None, "username": "old",
+             "status": "EXPIRED", "is_trial": True, "is_active": False},
+        ],
+    }]
+    det = make_detector(geo_map, recent_violations=0)
+    res = await run_check(det, [conn("1.1.1.1", 60)], shared=shared)
+    assert res.breakdown["hwid"].active_trial_accomplices == ["U-trial"]
+    assert res.recommended_action.value == "hard_block"
+    assert any("Связанные аккаунты" in r for r in res.reasons)
+
+
+@pytest.mark.asyncio
+async def test_trial_abuse_has_machine_signal():
+    """Правило «только абуз триалов» выбирает нарушение по коду, а не по тексту причины."""
+    geo_map = {"1.1.1.1": meta("1.1.1.1", country_code="RU", asn=1, asn_org="ISP",
+                               connection_type="residential")}
+    shared = [{
+        "hwid": "HW1", "self_telegram_id": 100, "self_email": None,
+        "self_is_trial": True, "self_is_active": True,
+        "other_users": [
+            {"uuid": "U-trial", "telegram_id": 201, "email": None, "username": "trial2",
+             "status": "ACTIVE", "is_trial": True, "is_active": True},
+        ],
+    }]
+    det = make_detector(geo_map, recent_violations=0)
+    res = await run_check(det, [conn("1.1.1.1", 60)], shared=shared)
+    assert "trial_abuse.active_trials" in res.signals
+    assert not any(s.startswith("sharing.") for s in res.signals)
+
+
+@pytest.mark.asyncio
+async def test_clean_user_has_no_signals():
+    geo_map = {"1.1.1.1": meta("1.1.1.1", country_code="RU", asn=1, asn_org="ISP",
+                               connection_type="residential")}
+    det = make_detector(geo_map, recent_violations=0)
+    res = await run_check(det, [conn("1.1.1.1", 60)])
+    assert res.signals == []
+
+
+@pytest.mark.asyncio
+async def test_hwid_no_accomplices_when_threshold_not_hit():
+    """Порог не пробит — список соучастников пуст, блокировать некого."""
+    geo_map = {"1.1.1.1": meta("1.1.1.1", country_code="RU", asn=1, asn_org="ISP",
+                               connection_type="residential")}
+    shared = [{
+        "hwid": "HW1", "self_telegram_id": 100, "self_email": None,
+        "self_is_trial": True, "self_is_active": True,
+        "other_users": [
+            {"uuid": "U-paid", "telegram_id": 202, "email": None, "username": "payer",
+             "status": "ACTIVE", "is_trial": False, "is_active": True},
+        ],
+    }]
+    det = make_detector(geo_map, recent_violations=0)
+    res = await run_check(det, [conn("1.1.1.1", 60)], shared=shared)
+    assert not res.breakdown["hwid"].active_trial_accomplices
+
+
+@pytest.mark.asyncio
+async def test_hwid_expired_trial_next_to_active_is_clean():
+    """Истёкший триал рядом с живой подпиской — обычный жизненный цикл, а не абуз:
+    живой триал на устройстве один, порог не пробит."""
+    geo_map = {"1.1.1.1": meta("1.1.1.1", country_code="RU", asn=1, asn_org="ISP",
+                               connection_type="residential")}
+    shared = [{
+        "hwid": "HW1", "self_telegram_id": 100, "self_email": None,
+        "self_is_trial": True, "self_is_active": True,
+        "other_users": [
+            {"uuid": "U1", "telegram_id": 201, "email": None, "username": "paid",
+             "status": "ACTIVE", "is_trial": False, "is_active": True},
+            {"uuid": "U2", "telegram_id": 201, "email": None, "username": "old-trial",
+             "status": "DISABLED", "is_trial": True, "is_active": False},
+        ],
+    }]
+    det = make_detector(geo_map, recent_violations=0)
+    res = await run_check(det, [conn("1.1.1.1", 60)], shared=shared)
+    assert res.breakdown["hwid"].max_active_trials_per_hwid == 1
+    assert res.breakdown["hwid"].score == 0.0
+    assert res.recommended_action.value != "hard_block"
+
+
+@pytest.mark.asyncio
+async def test_hwid_second_trial_under_own_telegram_is_abuse():
+    """Обход, пойманный 22.08: человек с истёкшим триалом удаляет устройство,
+    заводит вторую подписку через email, цепляет к ней тот же HWID и привязывает
+    свой же telegram_id. После привязки аккаунт для детектора снова один, живой
+    триал один, подписок две из десяти разрешённых — все прежние пороги молчат.
+    Ловит только счёт пробных подписок одного аккаунта на устройстве."""
+    geo_map = {"1.1.1.1": meta("1.1.1.1", country_code="RU", asn=1, asn_org="ISP",
+                               connection_type="residential")}
+    shared = [{
+        "hwid": "HW1", "self_telegram_id": 100, "self_email": None,
+        "self_is_trial": True, "self_is_active": True,
+        "other_users": [
+            {"uuid": "U1", "telegram_id": 100, "email": None, "username": "old-trial",
+             "status": "DISABLED", "is_trial": True, "is_active": False,
+             "removed_at": datetime.now(timezone.utc)},
+        ],
+    }]
+    det = make_detector(geo_map, recent_violations=0)
+    res = await run_check(det, [conn("1.1.1.1", 60)], shared=shared)
+    hwid = res.breakdown["hwid"]
+    assert hwid.max_active_trials_per_hwid == 1, "живой триал один — старые пороги слепы"
+    assert hwid.max_accounts_per_hwid == 1, "после привязки telegram_id аккаунт один"
+    assert hwid.per_account_abuse is False, "две подписки из десяти разрешённых"
+    assert hwid.max_trial_subs_per_hwid == 2
+    assert hwid.score == 100.0
+    assert res.recommended_action.value == "hard_block"
 
 
 @pytest.mark.asyncio
@@ -362,11 +538,14 @@ async def test_temporal_strong_sharing_reaches_100():
 
 @pytest.mark.asyncio
 async def test_mobile_carrier_not_false_positive():
-    """M3: те же 6 IP, но мобильный оператор (connection_type=mobile) — CGNAT-буфер
-    поднимает порог, floor_suppressed гасит temporal-floor -> нарушения НЕТ."""
+    """M3: те же 6 IP, но один мобильный оператор (connection_type=mobile) — CGNAT-буфер
+    поднимает порог, floor_suppressed гасит temporal-floor -> нарушения НЕТ.
+
+    Оператор один: шесть адресов из шести разных сетей за минуту — это уже не
+    CGNAT одного телефона, а толпа, и её детектор обязан ловить (см. ниже)."""
     geo_map = {
         f"{i}.{i}.{i}.{i}": meta(f"{i}.{i}.{i}.{i}", country_code="RU", city="Moscow",
-                                 latitude=55.7, longitude=37.6, asn=100 + i, asn_org=f"MegaFon-{i}",
+                                 latitude=55.7, longitude=37.6, asn=31133, asn_org="PJSC MegaFon",
                                  connection_type="mobile", is_mobile=True)
         for i in range(1, 7)
     }
@@ -374,6 +553,73 @@ async def test_mobile_carrier_not_false_positive():
     conns = [conn(f"{i}.{i}.{i}.{i}", 60 + i) for i in range(1, 7)]
     res = await run_check(det, conns, devices=1)
     assert res.total < 50.0, "M3: мобильный оператор не должен ловить ложное нарушение"
+
+
+def _crowd(n, mobile_every=None, started=None, seen=None):
+    """n адресов из n разных сетей и провайдеров; каждый mobile_every-й — мобильный.
+
+    started — старты в секундах назад (по умолчанию все минуту назад),
+    seen — последняя активность в секундах назад (None — без карты активности)."""
+    geo_map, conns = {}, []
+    for i in range(1, n + 1):
+        ip = f"{80 + i}.{10 + i}.{20 + i}.{30 + i}"
+        mobile = bool(mobile_every) and i % mobile_every == 0
+        geo_map[ip] = meta(ip, country_code="RU", city="Moscow", latitude=55.7, longitude=37.6,
+                           asn=1000 + i, asn_org="PJSC MegaFon" if mobile else f"ISP-{i}",
+                           connection_type="mobile" if mobile else "residential", is_mobile=mobile)
+        conns.append(conn(ip, started[i - 1] if started else 60 + i, seen_sec_ago=seen))
+    return geo_map, conns
+
+
+@pytest.mark.asyncio
+async def test_crowd_that_joined_over_an_hour_is_caught_by_activity():
+    """Старты вразнобой за час, все живы сейчас — по стартам это не группировалось никогда."""
+    geo_map, conns = _crowd(8, mobile_every=4, started=[600 * i for i in range(1, 9)], seen=15)
+    res = await run_check(make_detector(geo_map, recent_violations=3), conns, devices=1)
+    assert res.breakdown["temporal"].simultaneous_connections_count == 8
+    assert res.total >= 50.0
+
+
+@pytest.mark.asyncio
+async def test_batch_check_uses_live_connections_instead_of_db_rows():
+    geo_map, conns = _crowd(8, mobile_every=4, started=[600 * i for i in range(1, 9)], seen=15)
+    det = make_detector(geo_map, recent_violations=3)
+    det.db.batch_get_user_devices_counts = AsyncMock(return_value={"u": 1})
+    det.db.batch_get_active_connections = AsyncMock(return_value={"u": []})
+    det.db.batch_get_connection_histories = AsyncMock(return_value={})
+    det.db.batch_get_user_baselines = AsyncMock(return_value={})
+    det.db.batch_get_shared_hwids = AsyncMock(return_value={})
+    det.db.batch_get_srh_records = AsyncMock(return_value={})
+
+    results = await det.check_users_batch(["u"], live_connections={"u": conns})
+
+    det.db.batch_get_active_connections.assert_not_awaited()
+    assert results["u"].total >= 50.0
+
+
+@pytest.mark.asyncio
+async def test_mass_sharing_survives_one_mobile_address():
+    """Живой случай: один мобильный адрес среди восьми сетей обнулял нарушение целиком."""
+    geo_map, conns = _crowd(8, mobile_every=8)
+    res = await run_check(make_detector(geo_map, recent_violations=3), conns, devices=1)
+    assert res.breakdown["temporal"].strong_sharing
+    assert res.total >= 50.0
+
+
+@pytest.mark.asyncio
+async def test_crowd_of_operators_half_mobile_is_a_violation():
+    """Скрин из чата: шестнадцать адресов из шестнадцати сетей, половина мобильных."""
+    geo_map, conns = _crowd(16, mobile_every=2)
+    res = await run_check(make_detector(geo_map, recent_violations=3), conns, devices=1)
+    assert res.total >= 50.0
+
+
+@pytest.mark.asyncio
+async def test_two_operators_stay_a_network_switch():
+    """Домашний провайдер плюс мобильный — переключение сети, а не шаринг."""
+    geo_map, conns = _crowd(2, mobile_every=2)
+    res = await run_check(make_detector(geo_map, recent_violations=3), conns, devices=1)
+    assert res.total < 50.0
 
 
 def test_mobile_carriers_list_covers_major_operators():
@@ -401,3 +647,78 @@ async def test_profile_geo_baseline_revived_via_geoip():
     history = [{"ip_address": "77.88.8.8", "connected_at": datetime.utcnow() - timedelta(days=1)}]
     bl = await pa.build_baseline("u", days=30, connection_history=history)
     assert "RU" in bl["typical_countries"], "гео-baseline должен резолвиться через GeoIP по known_ips"
+
+
+# ── CGNAT: пул оператора считается источниками, а не адресами ──────
+
+@pytest.mark.asyncio
+async def test_cgnat_pool_does_not_look_like_sharing():
+    """Жалоба из чата: CGNAT раздал одному клиенту пачку адресов.
+
+    Двенадцать адресов МегаФона и двенадцать Билайна — по логам это был
+    один человек, открывший соединения к одному хосту. По адресам детектор
+    видел «24 разных», по источникам видит два.
+    """
+    geo_map = {}
+    conns = []
+    for i in range(2, 14):
+        ip = f"178.177.22.{i}"
+        geo_map[ip] = meta(ip, country_code="RU", city="Moscow", latitude=55.7, longitude=37.6,
+                           asn=31133, asn_org="PJSC MegaFon", connection_type="residential")
+        conns.append(conn(ip, 60 + i))
+    for i in range(179, 191):
+        ip = f"81.9.21.{i}"
+        geo_map[ip] = meta(ip, country_code="RU", city="Moscow", latitude=55.7, longitude=37.6,
+                           asn=16345, asn_org="PVimpelCom", connection_type="residential")
+        conns.append(conn(ip, 60 + i))
+
+    det = make_detector(geo_map, recent_violations=3)
+    res = await run_check(det, conns, devices=2)
+
+    assert res.breakdown["temporal"].score == 0.0, "два источника при двух устройствах — не шаринг"
+    assert res.recommended_action.value in ("no_action", "monitor")
+
+
+@pytest.mark.asyncio
+async def test_real_sharing_through_hosting_still_caught():
+    """Обратная сторона: у хостера соседние адреса — разные машины.
+
+    Схлопывание там не применяется, иначе прокси-пул на одном /24
+    превратился бы в «одного человека» и шаринг стал бы невидим.
+    """
+    geo_map = {}
+    conns = []
+    for i in range(1, 7):
+        ip = f"5.9.10.{i}"
+        geo_map[ip] = meta(ip, country_code="DE", city="Nuremberg", latitude=49.4, longitude=11.0,
+                           asn=24940, asn_org="Hetzner Online GmbH", connection_type="hosting")
+        conns.append(conn(ip, 60 + i))
+
+    det = make_detector(geo_map, recent_violations=3)
+    res = await run_check(det, conns, devices=1)
+
+    assert res.breakdown["temporal"].score == 100.0, "шесть машин хостера — это шаринг"
+
+
+@pytest.mark.asyncio
+async def test_violation_text_names_sources_and_addresses():
+    """Разбирать инцидент нужно по числам: сколько источников и сколько адресов."""
+    geo_map = {}
+    conns = []
+    for i in range(1, 9):
+        ip = f"178.177.22.{i}"
+        geo_map[ip] = meta(ip, country_code="RU", city="Moscow", latitude=55.7, longitude=37.6,
+                           asn=31133, asn_org="PJSC MegaFon", connection_type="residential")
+        conns.append(conn(ip, 60 + i))
+    # девятый адрес из чужой сети — источников станет два, порог при одном
+    # устройстве это уже превышает
+    geo_map["203.0.113.7"] = meta("203.0.113.7", country_code="RU", city="Moscow",
+                                  latitude=55.7, longitude=37.6, asn=64500,
+                                  asn_org="Some ISP", connection_type="fixed")
+    conns.append(conn("203.0.113.7", 70))
+
+    det = make_detector(geo_map, recent_violations=3)
+    res = await run_check(det, conns, devices=1)
+
+    reasons = " ".join(res.breakdown["temporal"].reasons)
+    assert "источник" in reasons and "адрес" in reasons, reasons

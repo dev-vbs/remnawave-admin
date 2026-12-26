@@ -4,8 +4,8 @@ Violations mixin — detection, whitelist, reports, batch methods.
 import asyncio
 import json
 import time
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 
 from shared.db._base import _db_row_to_api_format
 
@@ -17,6 +17,7 @@ from shared.db_schema import (
     VIOLATIONS_TABLE,
     VIOLATION_REPORTS_TABLE,
     VIOLATION_WHITELIST_TABLE,
+    USER_THROTTLES_TABLE,
 )
 from shared.db_query import delete_sql, insert_sql, select_sql, update_sql
 
@@ -60,9 +61,15 @@ class ViolationsMixin:
         hwid_matched_users: Optional[str] = None,
         user_agent_score: Optional[float] = None,
         suspicious_user_agents: Optional[str] = None,
+        dedup: bool = True,
     ) -> Tuple[Optional[int], bool]:
         """
         Сохранить нарушение в базу данных.
+
+        ``dedup=False`` — без склейки с ожидающим нарушением юзера. Для того,
+        у кого повторы и так сдерживает свой кулдаун: расход трафика со скором
+        ниже висящего торрента иначе исчезал, и карточка в Telegram была,
+        а записи в списке — нет.
 
         Returns:
             (ID записи, created): created=False — дедуп вернул существующую
@@ -95,7 +102,7 @@ class ViolationsMixin:
                             "ORDER BY detected_at DESC LIMIT 1",
                         ),
                         user_uuid, dedup_hours,
-                    )
+                    ) if dedup else None
                     if existing and float(existing["score"] or 0) >= score:
                         logger.debug(
                             "Skipping duplicate violation for user %s (pending id=%d, score %.1f >= %.1f)",
@@ -660,6 +667,76 @@ class ViolationsMixin:
             logger.error("Error getting violations by ASN type: %s", e, exc_info=True)
             return {}
 
+    async def violations_recap(
+        self, user_uuids: list, days: int = 30,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Сколько нарушений у каждого из пользователей за окно.
+
+        Считается пачкой на всю страницу списка: по запросу на строку вышло бы
+        двадцать походов в базу ради одного бейджа.
+
+        Аннулированные держим отдельным числом, а не выбрасываем: администратор
+        должен видеть и то, что человек попадался четырежды, и то, что дважды
+        из этого оказалось ошибкой детектора.
+        """
+        if not self.is_connected or not user_uuids:
+            return {}
+        try:
+            async with self.acquire() as conn:
+                rows = await conn.fetch(
+                    f"""
+                    SELECT user_uuid::text AS user_uuid,
+                           count(*) FILTER (WHERE action_taken IS DISTINCT FROM 'annulled') AS total,
+                           count(*) FILTER (WHERE action_taken = 'annulled') AS annulled,
+                           max(detected_at) FILTER (WHERE action_taken IS DISTINCT FROM 'annulled') AS last_at
+                    FROM {VIOLATIONS_TABLE}
+                    WHERE user_uuid = ANY($1::uuid[])
+                      AND detected_at > NOW() - make_interval(days => $2)
+                    GROUP BY user_uuid
+                    """,
+                    list({str(u) for u in user_uuids if u}), int(days),
+                )
+            return {
+                r["user_uuid"]: {
+                    "total": int(r["total"] or 0),
+                    "annulled": int(r["annulled"] or 0),
+                    "last_at": r["last_at"],
+                }
+                for r in rows
+            }
+        except Exception as e:
+            logger.warning("violations_recap failed: %s", e)
+            return {}
+
+    async def user_violation_history(
+        self, user_uuid: str, days: int = 30, limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """История нарушений пользователя за окно — для разговора по фактам.
+
+        Аннулированные тоже здесь, но помечены: спор «за что заблокировали»
+        разбирается по списку с датами, а не по памяти.
+        """
+        if not self.is_connected:
+            return []
+        try:
+            async with self.acquire() as conn:
+                rows = await conn.fetch(
+                    f"""
+                    SELECT id, detected_at, score, recommended_action, action_taken,
+                           COALESCE(reasons[1], '') AS reason
+                    FROM {VIOLATIONS_TABLE}
+                    WHERE user_uuid = $1::uuid
+                      AND detected_at > NOW() - make_interval(days => $2)
+                    ORDER BY detected_at DESC
+                    LIMIT $3
+                    """,
+                    user_uuid, int(days), int(limit),
+                )
+            return [dict(r) for r in rows]
+        except Exception as e:
+            logger.warning("user_violation_history failed: %s", e)
+            return []
+
     async def get_recent_violations_count(
         self,
         user_uuid: str,
@@ -773,7 +850,7 @@ class ViolationsMixin:
         self,
         violation_id: int,
         action_taken: str,
-        admin_telegram_id: int,
+        admin_telegram_id: Optional[int] = None,
         admin_comment: Optional[str] = None,
     ) -> bool:
         """
@@ -782,7 +859,8 @@ class ViolationsMixin:
         Args:
             violation_id: ID нарушения
             action_taken: Принятое действие
-            admin_telegram_id: Telegram ID администратора
+            admin_telegram_id: Telegram ID администратора; None — действие
+                выполнила система (автоблокировка), человека за ним нет
             admin_comment: Примечание администратора
 
         Returns:
@@ -1267,40 +1345,89 @@ class ViolationsMixin:
         message_text: Optional[str] = None
     ) -> Optional[int]:
         """
-        Сохранить отчёт в базу данных.
+        Сохранить отчёт. Отчёт за тот же тип и период перезаписывается, а не
+        копится дублем (ручная генерация, повтор планировщика); отметка об
+        отправке при этом сохраняется.
 
         Returns:
-            ID созданного отчёта или None при ошибке
+            ID отчёта или None при ошибке
         """
         if not self.is_connected:
             return None
 
         try:
             async with self.acquire() as conn:
-                result = await conn.fetchval(
-                    insert_sql(
-                        VIOLATION_REPORTS_TABLE,
-                        [
-                            "report_type", "period_start", "period_end",
-                            "total_violations", "critical_count", "warning_count", "monitor_count", "unique_users",
-                            "prev_total_violations", "trend_percent",
-                            "top_violators", "by_country", "by_action", "by_asn_type",
-                            "message_text", "generated_at",
-                        ],
-                        values="$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW()",
-                        returning="id",
-                    ),
+                return await conn.fetchval(
+                    f"""
+                    INSERT INTO {VIOLATION_REPORTS_TABLE} (
+                        report_type, period_start, period_end,
+                        total_violations, critical_count, warning_count, monitor_count, unique_users,
+                        prev_total_violations, trend_percent,
+                        top_violators, by_country, by_action, by_asn_type,
+                        message_text, generated_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
+                    ON CONFLICT (report_type, period_start, period_end) DO UPDATE SET
+                        total_violations = EXCLUDED.total_violations,
+                        critical_count = EXCLUDED.critical_count,
+                        warning_count = EXCLUDED.warning_count,
+                        monitor_count = EXCLUDED.monitor_count,
+                        unique_users = EXCLUDED.unique_users,
+                        prev_total_violations = EXCLUDED.prev_total_violations,
+                        trend_percent = EXCLUDED.trend_percent,
+                        top_violators = EXCLUDED.top_violators,
+                        by_country = EXCLUDED.by_country,
+                        by_action = EXCLUDED.by_action,
+                        by_asn_type = EXCLUDED.by_asn_type,
+                        message_text = EXCLUDED.message_text,
+                        generated_at = NOW()
+                    RETURNING id
+                    """,
                     report_type, period_start, period_end,
                     total_violations, critical_count, warning_count, monitor_count, unique_users,
                     prev_total_violations, trend_percent,
                     top_violators, by_country, by_action, by_asn_type,
                     message_text
                 )
-                return result
 
         except Exception as e:
             logger.error("Error saving violation report: %s", e, exc_info=True)
             return None
+
+    async def get_report_by_id(self, report_id: int) -> Optional[Dict[str, Any]]:
+        """Отчёт по id — любой давности."""
+        if not self.is_connected:
+            return None
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                select_sql(VIOLATION_REPORTS_TABLE, "*", "WHERE id = $1"), report_id,
+            )
+        return dict(row) if row else None
+
+    async def get_report_for_period(
+        self, report_type: str, period_start: datetime, period_end: datetime,
+    ) -> Optional[Dict[str, Any]]:
+        """Отчёт этого типа за ровно этот период, если уже есть."""
+        if not self.is_connected:
+            return None
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                select_sql(
+                    VIOLATION_REPORTS_TABLE, "*",
+                    "WHERE report_type = $1 AND period_start = $2 AND period_end = $3",
+                ),
+                report_type, period_start, period_end,
+            )
+        return dict(row) if row else None
+
+    async def delete_report(self, report_id: int) -> bool:
+        """Удалить отчёт; False — такого нет."""
+        if not self.is_connected:
+            return False
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                f"DELETE FROM {VIOLATION_REPORTS_TABLE} WHERE id = $1", report_id,
+            )
+        return result == "DELETE 1"
 
     async def mark_report_sent(self, report_id: int) -> bool:
         """Отметить отчёт как отправленный."""
@@ -1466,7 +1593,7 @@ class ViolationsMixin:
     async def batch_get_user_devices_counts(
         self, user_uuids: List[str]
     ) -> Dict[str, int]:
-        """Batch get device counts from users.raw_data. Returns {uuid: count}."""
+        """Batch get device limits from users.raw_data. Returns {uuid: limit}; 0 — безлимит."""
         if not self.is_connected or not user_uuids:
             return {}
 
@@ -1493,7 +1620,7 @@ class ViolationsMixin:
                         hwid_limit = response.get("hwidDeviceLimit")
                         if hwid_limit is not None:
                             limit = int(hwid_limit)
-                            count = 1 if limit == 0 else max(1, limit)
+                            count = 0 if limit == 0 else max(1, limit)
                         else:
                             dc = response.get("devicesCount")
                             if dc is not None:
@@ -1615,9 +1742,23 @@ class ViolationsMixin:
     async def batch_get_shared_hwids(
         self, user_uuids: List[str]
     ) -> Dict[str, List[Dict[str, Any]]]:
-        """Batch get shared HWIDs for multiple users."""
+        """Batch get shared HWIDs for multiple users.
+
+        Держит тот же контракт, что и ``get_shared_hwids_for_user``: email для
+        группировки подписок одного человека без Telegram, ``is_trial`` и
+        ``is_active`` для отсечки апгрейда «пробная → платная» от абуза
+        параллельных триалов. Это горячий путь (коллектор и HWID-скан идут
+        через ``check_users_batch``), поэтому расхождение с одиночным методом
+        означало бы, что анализатор в проде работает вслепую.
+        """
         if not self.is_connected or not user_uuids:
             return {}
+
+        from shared.db.network import (
+            _load_trial_settings, _is_trial_user, _subscription_is_active,
+        )
+
+        trial_tags, trial_squads = _load_trial_settings()
 
         try:
             async with self.acquire() as conn:
@@ -1625,9 +1766,20 @@ class ViolationsMixin:
                     f"""
                     SELECT h1.user_uuid::text AS source_uuid,
                            h2.hwid,
+                           -- отвязанные устройства остаются в выдаче: схема
+                           -- «удалил → новый аккаунт → тот же HWID → триал»
+                           -- иначе не видна, в снимке аккаунт всегда один
+                           h2.removed_at AS removed_at,
+                           h1.removed_at AS self_removed_at,
                            u.uuid::text AS user_uuid,
                            u.username, u.status, u.telegram_id,
-                           me.telegram_id AS self_telegram_id
+                           u.email, u.tag, u.expire_at, u.raw_data,
+                           me.telegram_id AS self_telegram_id,
+                           me.email       AS self_email,
+                           me.status      AS self_status,
+                           me.tag         AS self_tag,
+                           me.expire_at   AS self_expire_at,
+                           me.raw_data    AS self_raw_data
                     FROM {USER_HWID_DEVICES_TABLE} h1
                     JOIN {USERS_TABLE} me ON me.uuid = h1.user_uuid
                     JOIN {USER_HWID_DEVICES_TABLE} h2
@@ -1650,6 +1802,13 @@ class ViolationsMixin:
                     temp[src][hwid] = {
                         "hwid": hwid,
                         "self_telegram_id": r["self_telegram_id"],
+                        "self_email": r["self_email"],
+                        "self_is_trial": _is_trial_user(
+                            r["self_tag"], r["self_raw_data"], trial_tags, trial_squads,
+                        ),
+                        "self_is_active": _subscription_is_active(
+                            r["self_expire_at"], r["self_status"],
+                        ),
                         "other_users": [],
                     }
                 temp[src][hwid]["other_users"].append({
@@ -1657,6 +1816,12 @@ class ViolationsMixin:
                     "username": r["username"],
                     "status": r["status"],
                     "telegram_id": r["telegram_id"],
+                    "email": r["email"],
+                    "is_trial": _is_trial_user(r["tag"], r["raw_data"], trial_tags, trial_squads),
+                    "is_active": _subscription_is_active(r["expire_at"], r["status"]),
+                    # Устройство у этого аккаунта уже отвязано: связь
+                    # историческая, но для детекта абуза она и важна
+                    "removed_at": r["removed_at"],
                 })
 
             for src, hwid_groups in temp.items():
@@ -1681,7 +1846,8 @@ class ViolationsMixin:
                         "user_uuid::text, hwid, platform, os_version, "
                         "device_model, app_version, user_agent, "
                         "created_at, updated_at",
-                        "WHERE user_uuid = ANY($1::uuid[]) ORDER BY user_uuid, created_at DESC",
+                        "WHERE user_uuid = ANY($1::uuid[]) AND removed_at IS NULL "
+                        "ORDER BY user_uuid, created_at DESC",
                     ),
                     user_uuids,
                 )
@@ -1729,7 +1895,8 @@ class ViolationsMixin:
                     """
                     SELECT sub.* FROM unnest($1::text[]) AS t(uid)
                     CROSS JOIN LATERAL (
-                        SELECT id, user_uuid::text, request_ip, user_agent, request_at
+                        SELECT id, user_uuid::text, request_ip, user_agent, request_at,
+                               srr_response_type, srr_rule_name
                         FROM subscription_request_history
                         WHERE user_uuid = t.uid::uuid
                         ORDER BY request_at DESC
@@ -1748,3 +1915,210 @@ class ViolationsMixin:
             logger.warning("batch_get_srh_records failed: %s", e)
             return {}
 
+    async def batch_get_ua_review_state(
+        self, user_uuids: List[str]
+    ) -> Dict[str, Dict[str, Any]]:
+        """Что из улик User-Agent анализатора клиента оператор уже разобрал.
+
+        ``reviewed_until`` — когда разобрано последнее нарушение с подозрительными
+        UA: запросы подписки до этого момента оператор уже видел. ``accepted`` —
+        пары (классификация, UA) из аннулированных нарушений: их признали ложным
+        срабатыванием для этого клиента.
+        """
+        if not self.is_connected or not user_uuids:
+            return {}
+
+        try:
+            async with self.acquire() as conn:
+                rows = await conn.fetch(
+                    f"""
+                    SELECT user_uuid::text AS user_uuid,
+                           MAX(action_taken_at) AS reviewed_until,
+                           jsonb_agg(suspicious_user_agents)
+                               FILTER (WHERE action_taken = 'annulled') AS annulled_agents
+                    FROM {VIOLATIONS_TABLE}
+                    WHERE user_uuid = ANY($1::uuid[])
+                      AND action_taken IS NOT NULL
+                      AND suspicious_user_agents IS NOT NULL
+                    GROUP BY user_uuid
+                    """,
+                    user_uuids,
+                )
+        except Exception as e:
+            logger.warning("batch_get_ua_review_state failed: %s", e)
+            return {}
+
+        result: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            groups = row["annulled_agents"]
+            if isinstance(groups, str):
+                groups = json.loads(groups)
+            accepted = {
+                (a["classification"], (a.get("user_agent") or "")[:200])
+                for agents in groups or []
+                for a in agents or []
+                if isinstance(a, dict) and a.get("classification")
+            }
+            result[row["user_uuid"]] = {
+                "reviewed_until": row["reviewed_until"],
+                "accepted": accepted,
+            }
+        return result
+
+
+    # ==================== Ограничение скорости ====================
+
+    async def add_user_throttle(
+        self,
+        user_uuid: str,
+        rate_kbit: int,
+        reason: Optional[str] = None,
+        admin_id: Optional[int] = None,
+        admin_username: Optional[str] = None,
+        until: Optional[datetime] = None,
+        prev_squads: Optional[List[str]] = None,
+    ) -> tuple:
+        """Поставить пользователю ограничение скорости.
+
+        Повторный вызов заменяет прежнее ограничение целиком: у человека
+        оно одно, и «ещё немного помедленнее» — это просто другая скорость,
+        а не второе правило поверх первого.
+
+        ``until=None`` — бессрочно, до ручного снятия.
+
+        Returns:
+            (success: bool, error: Optional[str])
+        """
+        if not self.is_connected:
+            return (False, "Database not connected")
+        if rate_kbit <= 0:
+            return (False, "rate_kbit must be positive")
+
+        try:
+            async with self.acquire() as conn:
+                await conn.execute(
+                    insert_sql(
+                        USER_THROTTLES_TABLE,
+                        ["user_uuid", "rate_kbit", "reason", "created_by_admin_id",
+                         "created_by_username", "until", "prev_squads"],
+                        suffix="ON CONFLICT (user_uuid) DO UPDATE SET "
+                        "rate_kbit = EXCLUDED.rate_kbit, "
+                        "reason = EXCLUDED.reason, "
+                        "created_by_admin_id = EXCLUDED.created_by_admin_id, "
+                        "created_by_username = EXCLUDED.created_by_username, "
+                        "created_at = NOW(), "
+                        "until = EXCLUDED.until, "
+                        # Прежние сквады не затираем повторной постановкой: снимок
+                        # сделан до первого переезда, а сейчас человек уже в резервном.
+                        "prev_squads = COALESCE(user_throttles.prev_squads, EXCLUDED.prev_squads)",
+                    ),
+                    user_uuid, int(rate_kbit), reason, admin_id, admin_username, until,
+                    json.dumps(prev_squads) if prev_squads else None,
+                )
+                return (True, None)
+        except Exception as e:
+            logger.error("Failed to throttle user %s: %s", user_uuid, e, exc_info=True)
+            return (False, str(e))
+
+    async def remove_user_throttle(self, user_uuid: str) -> bool:
+        """Снять ограничение скорости. True — если оно было."""
+        if not self.is_connected:
+            return False
+        try:
+            async with self.acquire() as conn:
+                result = await conn.execute(
+                    delete_sql(USER_THROTTLES_TABLE, "user_uuid = $1"), user_uuid,
+                )
+                return result != "DELETE 0"
+        except Exception as e:
+            logger.error("Failed to unthrottle user %s: %s", user_uuid, e, exc_info=True)
+            return False
+
+    async def get_user_throttle(self, user_uuid: str) -> Optional[Dict[str, Any]]:
+        """Действующее ограничение пользователя. None — если его нет или срок вышел."""
+        if not self.is_connected:
+            return None
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                select_sql(
+                    USER_THROTTLES_TABLE,
+                    "*",
+                    "WHERE user_uuid = $1 AND (until IS NULL OR until > NOW())",
+                ),
+                user_uuid,
+            )
+        return dict(row) if row else None
+
+    async def get_active_throttles(self) -> List[Dict[str, Any]]:
+        """Все действующие ограничения — их синхронизатор и раскладывает по нодам."""
+        if not self.is_connected:
+            return []
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                select_sql(
+                    USER_THROTTLES_TABLE,
+                    "user_uuid::text, rate_kbit, reason, until, created_at, created_by_username, prev_squads",
+                    "WHERE until IS NULL OR until > NOW() ORDER BY created_at DESC",
+                )
+            )
+        return [dict(r) for r in rows]
+
+    async def cleanup_expired_throttles(self) -> int:
+        """Убрать ограничения, срок которых вышел. Возвращает число снятых."""
+        if not self.is_connected:
+            return 0
+        try:
+            async with self.acquire() as conn:
+                result = await conn.execute(
+                    delete_sql(USER_THROTTLES_TABLE, "until IS NOT NULL AND until <= NOW()")
+                )
+                return int(result.split()[-1]) if result else 0
+        except Exception as e:
+            logger.warning("Throttle cleanup failed: %s", e)
+            return 0
+
+    async def get_throttle_rules_by_node(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Действующие ограничения, разложенные по нодам: {node_uuid: [{ip, rate_kbit}]}.
+
+        Берутся живые подключения ограниченных пользователей — адреса они
+        меняют часто, и правила пересобираются по свежим данным.
+
+        Адрес, за которым сидит кто-то НЕ ограниченный, пропускается: за
+        одним адресом мобильного оператора живёт целый район, и резать его
+        целиком значит наказать невиновных. На проде таких адресов около
+        полутора процентов, так что отказ дешевле ошибки.
+        """
+        if not self.is_connected:
+            return {}
+
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT DISTINCT uc.node_uuid::text AS node_uuid,
+                       uc.ip_address::text AS ip,
+                       t.rate_kbit
+                FROM {USER_CONNECTIONS_TABLE} uc
+                JOIN {USER_THROTTLES_TABLE} t ON t.user_uuid = uc.user_uuid
+                WHERE uc.disconnected_at IS NULL
+                  AND uc.node_uuid IS NOT NULL
+                  AND (t.until IS NULL OR t.until > NOW())
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM {USER_CONNECTIONS_TABLE} other
+                      LEFT JOIN {USER_THROTTLES_TABLE} ot
+                             ON ot.user_uuid = other.user_uuid
+                            AND (ot.until IS NULL OR ot.until > NOW())
+                      WHERE other.ip_address = uc.ip_address
+                        AND other.disconnected_at IS NULL
+                        AND other.user_uuid <> uc.user_uuid
+                        AND ot.user_uuid IS NULL
+                  )
+                """
+            )
+
+        by_node: Dict[str, List[Dict[str, Any]]] = {}
+        for r in rows:
+            by_node.setdefault(r["node_uuid"], []).append(
+                {"ip": r["ip"], "rate_kbit": int(r["rate_kbit"])}
+            )
+        return by_node

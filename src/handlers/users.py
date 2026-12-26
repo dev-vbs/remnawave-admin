@@ -10,7 +10,6 @@ from aiogram import F, Router
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message
 from aiogram.utils.i18n import gettext as _
 
-from src.config import get_settings
 from src.utils.auth import BotAdmin
 from shared.rbac import filter_by_scope
 
@@ -107,6 +106,23 @@ def _user_matches_query(user: dict, normalized_query: str) -> bool:
     return any(needle in field for field in candidates if field)
 
 
+async def _user_detail_uuid(info: dict) -> str:
+    """Локальный uuid юзера для callback_data карточек действий.
+
+    v2 payload несёт uuid; панель v3 — числовой id (локальный uuid
+    генерируется отдельно). Резолвим id → локальный uuid, иначе отдаём
+    сам id как строку.
+    """
+    from shared.data_access import resolve_local_user_uuid
+    local_uuid = await resolve_local_user_uuid(info)
+    if local_uuid:
+        return local_uuid
+    panel_id = info.get("id")
+    if panel_id is not None:
+        return str(panel_id)
+    return str(info.get("uuid") or "")
+
+
 def _format_user_choice(user: dict) -> str:
     """Форматирует пользователя для отображения в списке."""
     status = user.get("status", "UNKNOWN")
@@ -161,7 +177,12 @@ async def _fetch_user(query: str) -> dict:
     
     # Fallback на API
     if query.isdigit():
-        return await internal_api_client.get_user_by_telegram_id(int(query))
+        result = await internal_api_client.get_users_stream(telegram_id=int(query))
+        payload = result.get("response", result) if isinstance(result, dict) else result
+        users = payload.get("users", []) if isinstance(payload, dict) else payload
+        if users:
+            return {"response": users[0]}
+        raise ValueError(f"User with telegram id {query} not found")
     return await internal_api_client.get_user_by_username(query)
 
 
@@ -250,7 +271,7 @@ async def _send_user_summary(target: Message | CallbackQuery, user: dict, back_t
     summary = build_user_summary(user, _)
     info = user.get("response", user)
     status = info.get("status", "UNKNOWN")
-    uuid = info.get("uuid")
+    uuid = await _user_detail_uuid(info)
     reply_markup = user_actions_keyboard(uuid, status, back_to=back_to, admin=admin)
     user_id = None
     if isinstance(target, CallbackQuery):
@@ -320,7 +341,7 @@ async def _show_user_search_results(target: Message | CallbackQuery, query: str,
     rows = []
     for user in results[:MAX_SEARCH_RESULTS]:
         info = user.get("response", user)
-        uuid = info.get("uuid")
+        uuid = await _user_detail_uuid(info)
         if not uuid:
             continue
         rows.append([InlineKeyboardButton(text=_format_user_choice(info), callback_data=f"user_search:view:{uuid}")])
@@ -570,7 +591,8 @@ async def _create_user(target: Message | CallbackQuery, data: dict, admin: BotAd
             tag=data.get("tag"),
             email=data.get("email"),
             short_uuid=data.get("short_uuid"),
-            uuid=data.get("uuid"),
+            # uuid панели не передаём: с 3.0.0 идентификатор выдаёт сама
+            # панель, задать свой при создании больше нельзя.
             vless_uuid=data.get("vless_uuid"),
             ss_password=data.get("ss_password"),
             trojan_password=data.get("trojan_password"),
@@ -584,10 +606,10 @@ async def _create_user(target: Message | CallbackQuery, data: dict, admin: BotAd
             if not quota_incremented:
                 # Rollback: delete the created user
                 info = user.get("response", user)
-                user_uuid = info.get("uuid", "")
-                if user_uuid:
+                panel_id = info.get("id") or info.get("uuid", "")
+                if panel_id:
                     try:
-                        await internal_api_client.delete_user(user_uuid)
+                        await internal_api_client.delete_user(panel_id)
                     except Exception:
                         pass
                 remaining = max(0, (admin.max_users or 0) - admin.users_created)
@@ -613,10 +635,10 @@ async def _create_user(target: Message | CallbackQuery, data: dict, admin: BotAd
                     # consistent. Same pattern as the `users_created`
                     # check above.
                     info = user.get("response", user)
-                    user_uuid = info.get("uuid", "")
-                    if user_uuid:
+                    panel_id = info.get("id") or info.get("uuid", "")
+                    if panel_id:
                         try:
-                            await internal_api_client.delete_user(user_uuid)
+                            await internal_api_client.delete_user(panel_id)
                         except Exception:
                             pass
                     remaining_gb = max(0, (admin.max_traffic_gb or 0) - (admin.traffic_used_bytes // 1073741824))
@@ -648,8 +670,9 @@ async def _create_user(target: Message | CallbackQuery, data: dict, admin: BotAd
     logger.info("👤 User created successfully: %s", user)
     info = user.get("response", user)
     status = info.get("status", "UNKNOWN")
-    logger.info("👤 Sending success message: status=%s uuid=%s", status, info.get("uuid", ""))
-    reply_markup = user_actions_keyboard(info.get("uuid", ""), status, admin=admin)
+    user_uuid = await _user_detail_uuid(info)
+    logger.info("👤 Sending success message: status=%s uuid=%s", status, user_uuid)
+    reply_markup = user_actions_keyboard(user_uuid, status, admin=admin)
     detail = build_user_summary(user, _)
     await _send_clean_message(target, detail, reply_markup=reply_markup, parse_mode="HTML")
     logger.info("👤 Success message sent")
@@ -659,12 +682,19 @@ async def _create_user(target: Message | CallbackQuery, data: dict, admin: BotAd
         if db_service.is_connected:
             await db_service.upsert_user(user)
             if admin and admin.account_id:
-                async with db_service.acquire() as conn:
-                    user_uuid = info.get("uuid", "")
-                    if user_uuid:
+                # v3: панель не шлёт uuid — локальный uuid генерируется при
+                # upsert'е. Резолвим его по панельному id, чтобы записать владельца.
+                local_uuid = user_uuid
+                if not info.get("uuid") and info.get("id") is not None:
+                    try:
+                        local_uuid = await db_service.get_user_uuid_by_panel_id(int(info["id"])) or ""
+                    except (TypeError, ValueError):
+                        local_uuid = ""
+                if local_uuid:
+                    async with db_service.acquire() as conn:
                         await conn.execute(
                             "UPDATE users SET created_by_admin_id = $1 WHERE uuid = $2",
-                            admin.account_id, user_uuid,
+                            admin.account_id, local_uuid,
                         )
     except Exception:
         logger.exception("Failed to persist user to local DB")
@@ -673,13 +703,13 @@ async def _create_user(target: Message | CallbackQuery, data: dict, admin: BotAd
     if admin and admin.account_id:
         try:
             from shared.rbac import write_audit_log
-            user_uuid = info.get("uuid", "")
+            audit_uuid = user_uuid or info.get("uuid", "") or (info.get("id") if info.get("id") is not None else "")
             await write_audit_log(
                 admin_id=admin.account_id,
                 admin_username=admin.username,
                 action="user.create",
                 resource="users",
-                resource_id=str(user_uuid),
+                resource_id=str(audit_uuid),
                 details=json.dumps({"username": username}),
                 ip_address=None,  # Bot context doesn't have IP
             )
@@ -688,62 +718,16 @@ async def _create_user(target: Message | CallbackQuery, data: dict, admin: BotAd
 
     BOT_CREATING_USERS.discard(username)
 
-    # Отправляем уведомление в чат нотификаций (лог для менеджера)
+    # Карточка в чат нотификаций (лог для менеджера) — та же, что по вебхуку
+    # панели: QR, лимиты, ссылка под спойлером, — плюс кто создал. Сам вебхук
+    # на юзеров, созданных ботом, подавлен BOT_CREATING_USERS.
     try:
-        settings = get_settings()
-        notif_chat_id = settings.notifications_chat_id
-        if notif_chat_id is not None:
-            bot = target.bot if isinstance(target, Message) else target.message.bot
-            topic_id = settings.get_topic_for_users()
-            notification_lines = [
-                _("notification.user_created_title"),
-                "",
-                f"👤 Username: <code>{_esc(info.get('username', 'n/a'))}</code>",
-                f"🆔 Short UUID: <code>{info.get('shortUuid', '') or info.get('uuid', '')[:8]}</code>",
-                "",
-                f"<b>{_('user.edit_section_traffic')}</b>",
-                f"   {_('user.edit_traffic_limit')}: <code>{format_bytes(traffic_limit_bytes) if traffic_limit_bytes else _('user.unlimited')}</code>",
-                f"   {_('user.edit_expire')}: <code>{format_datetime(info.get('expireAt')) if info.get('expireAt') else '—'}</code>",
-                f"   {_('user.edit_strategy')}: <code>{info.get('trafficLimitStrategy') or 'NO_RESET'}</code>",
-            ]
-            hwid = info.get("hwidDeviceLimit")
-            if hwid is not None:
-                notification_lines.append(f"   {_('user.edit_hwid')}: <code>{'∞' if hwid == 0 else hwid}</code>")
-            notification_lines.append("")
-            sub_url = info.get("subscriptionUrl")
-            if sub_url:
-                url_display = _esc(sub_url[:80]) + ("..." if len(sub_url) > 80 else "")
-                notification_lines.append(f"🔗 Subscription: <code>{url_display}</code>")
-            active_squads = info.get("activeInternalSquads", [])
-            if active_squads:
-                squad_names = []
-                for sq in active_squads:
-                    if isinstance(sq, dict):
-                        squad_names.append(sq.get("name", sq.get("uuid", "?")))
-                    else:
-                        squad_names.append(str(sq))
-                notification_lines.append(f"{_('user.edit_section_squad')}: <code>{_esc(', '.join(squad_names))}</code>")
-            telegram_id = info.get("telegramId")
-            if telegram_id is not None:
-                notification_lines.append(f"{_('user.edit_telegram')}: <code>{telegram_id}</code>")
-            email = info.get("email")
-            if email:
-                notification_lines.append(f"{_('user.edit_email')}: <code>{_esc(email)}</code>")
-            desc = info.get("description")
-            if desc:
-                notification_lines.append(f"{_('user.edit_description')}: <code>{_esc(desc[:100])}</code>")
-            if admin:
-                notification_lines.append("")
-                notification_lines.append(_("notification.user_created_created_by").format(created_by=_esc(admin.username)))
-            notif_text = "\n".join(notification_lines)
-            kwargs = {
-                "chat_id": notif_chat_id,
-                "text": notif_text,
-                "parse_mode": "HTML",
-            }
-            if topic_id is not None:
-                kwargs["message_thread_id"] = topic_id
-            await bot.send_message(**kwargs)
+        bot = target.bot if isinstance(target, Message) else target.message.bot
+        await send_user_notification(
+            bot, "created", info,
+            subscription_url=info.get("subscriptionUrl"),
+            created_by=admin.username if admin else None,
+        )
     except Exception:
         logger.exception("Failed to send user creation notification")
 
@@ -909,7 +893,8 @@ async def _apply_user_update(target: Message | CallbackQuery, user_uuid: str, pa
         except Exception:
             logger.debug("Failed to get old user data for notification user_uuid=%s", user_uuid)
         
-        await internal_api_client.update_user(user_uuid, **payload)
+        panel_user_id = await data_access.resolve_panel_user_id(user_uuid)
+        await internal_api_client.update_user(panel_user_id, **payload)
         user = await data_access.get_user_by_uuid_wrapped(user_uuid)
         info = user.get("response", user)
         text = _format_user_edit_snapshot(info, _)
@@ -1684,27 +1669,28 @@ async def cb_user_actions(callback: CallbackQuery, admin: BotAdmin) -> None:
         return
     
     try:
+        panel_user_id = await data_access.resolve_panel_user_id(user_uuid)
         if action == "enable":
-            await internal_api_client.enable_user(user_uuid)
+            await internal_api_client.enable_user(panel_user_id)
         elif action == "disable":
             if "confirm" not in callback.data:
                 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
                 keyboard = InlineKeyboardMarkup(inline_keyboard=[
                     [
-                        InlineKeyboardButton(text="✅ " + _("common.confirm", default="Да, отключить"), callback_data=f"user:{user_uuid}:disable:confirm"),
+                        InlineKeyboardButton(text="✅ " + _("user.disable_confirm_button", default="Да, отключить"), callback_data=f"user:{user_uuid}:disable:confirm"),
                         InlineKeyboardButton(text="❌ " + _("common.cancel", default="Отмена"), callback_data=f"user:{user_uuid}"),
                     ],
                 ])
                 await _edit_text_safe(callback.message, f"⚠️ <b>{_('user.disable_confirm', default='Отключить пользователя?')}</b>", reply_markup=keyboard, parse_mode="HTML")
                 return
-            await internal_api_client.disable_user(user_uuid)
+            await internal_api_client.disable_user(panel_user_id)
         elif action == "reset":
             # Apply quota counter changes via shared helper
             try:
                 # Fetch used_traffic_bytes BEFORE the reset so the counter
                 # is incremented by the correct amount.
                 creator_id, _limit, used_bytes = await fetch_user_quota_data(user_uuid)
-                await internal_api_client.reset_user_traffic(user_uuid)
+                await internal_api_client.reset_user_traffic(panel_user_id)
                 await apply_user_reset_traffic_quotas(creator_id, used_bytes)
             except Exception:
                 logger.debug("Failed to update usage counters on single reset user_uuid=%s", user_uuid)
@@ -1740,7 +1726,7 @@ async def cb_user_actions(callback: CallbackQuery, admin: BotAdmin) -> None:
                 return
         elif action == "revoke_confirm":
             # Подтвержденное отзыв подписки
-            await internal_api_client.revoke_user_subscription(user_uuid)
+            await internal_api_client.revoke_user_subscription(panel_user_id)
         else:
             await callback.answer(_("errors.generic"), show_alert=True)
             return
@@ -1986,7 +1972,7 @@ async def cb_user_configs(callback: CallbackQuery) -> None:
         
         # Получаем доступные ноды пользователя для формирования конфигов
         try:
-            nodes_data = await internal_api_client.get_user_accessible_nodes(user_uuid)
+            nodes_data = await internal_api_client.get_user_accessible_nodes(await data_access.resolve_panel_user_id(user_uuid))
             nodes_response = nodes_data.get("response", nodes_data)
             
             # Логируем структуру ответа для отладки
@@ -2396,7 +2382,7 @@ async def cb_user_node_configs(callback: CallbackQuery) -> None:
         user_info = user.get("response", user)
         
         # Получаем доступные ноды
-        nodes_data = await internal_api_client.get_user_accessible_nodes(user_uuid)
+        nodes_data = await internal_api_client.get_user_accessible_nodes(await data_access.resolve_panel_user_id(user_uuid))
         nodes_response = nodes_data.get("response", nodes_data)
         accessible_nodes = nodes_response.get("activeNodes", []) if isinstance(nodes_response, dict) else []
         
@@ -2540,7 +2526,7 @@ async def cb_user_sub_link(callback: CallbackQuery) -> None:
                 return
             
             # Получаем доступные ноды
-            nodes_data = await internal_api_client.get_user_accessible_nodes(user_uuid)
+            nodes_data = await internal_api_client.get_user_accessible_nodes(await data_access.resolve_panel_user_id(user_uuid))
             nodes_response = nodes_data.get("response", nodes_data)
             accessible_nodes = nodes_response.get("activeNodes", []) if isinstance(nodes_response, dict) else []
             
@@ -2675,7 +2661,7 @@ async def cb_user_sub_link(callback: CallbackQuery) -> None:
             # Если ссылок нет, генерируем из доступных нод (как в cb_user_configs)
             if not subscription_links:
                 try:
-                    nodes_data = await internal_api_client.get_user_accessible_nodes(user_uuid)
+                    nodes_data = await internal_api_client.get_user_accessible_nodes(await data_access.resolve_panel_user_id(user_uuid))
                     nodes_response = nodes_data.get("response", nodes_data)
                     accessible_nodes = nodes_response.get("activeNodes", []) if isinstance(nodes_response, dict) else []
                     
@@ -3044,7 +3030,7 @@ async def cb_user_stats(callback: CallbackQuery) -> None:
     try:
         if action == "sub_history":
             # История запросов подписки
-            history_data = await internal_api_client.get_user_subscription_request_history(user_uuid)
+            history_data = await internal_api_client.get_user_subscription_request_history(await data_access.resolve_panel_user_id(user_uuid))
             history = history_data.get("response", {}).get("records", [])
 
             if not history:
@@ -3055,14 +3041,20 @@ async def cb_user_stats(callback: CallbackQuery) -> None:
                     date = format_datetime(record.get("requestAt"))
                     user_agent = record.get("userAgent", "—")
                     request_ip = record.get("requestIp", "—")
-                    lines.append(
-                        _("user.stats.subscription_history_item").format(
-                            index=i,
-                            date=date,
-                            userAgent=_esc(user_agent[:50]) if user_agent else "—",
-                            ip=_esc(request_ip) if request_ip else "—",
-                        )
+                    item = _("user.stats.subscription_history_item").format(
+                        index=i,
+                        date=date,
+                        userAgent=_esc(user_agent[:50]) if user_agent else "—",
+                        ip=_esc(request_ip) if request_ip else "—",
                     )
+                    # Панель 3.1.0+ говорит, какое правило SRR обработало запрос.
+                    # На 2.x полей нет — строка просто не добавляется.
+                    rule = record.get("srrRuleName") or record.get("srrResponseType")
+                    if rule:
+                        item += _("user.stats.subscription_history_rule").format(
+                            rule=_esc(str(rule)[:40])
+                        )
+                    lines.append(item)
                 text = "\n".join(lines)
 
             keyboard = InlineKeyboardMarkup(
@@ -3258,7 +3250,7 @@ async def cb_user_traffic_nodes_period(callback: CallbackQuery) -> None:
             return
         
         # Получаем статистику трафика
-        traffic_data = await internal_api_client.get_user_traffic_stats(user_uuid, start, end)
+        traffic_data = await internal_api_client.get_user_traffic_stats(await data_access.resolve_panel_user_id(user_uuid), start, end)
         response = traffic_data.get("response", {})
         total_traffic = response.get("totalTrafficBytes", 0)
         nodes_usage = response.get("nodesUsage", [])
@@ -3380,7 +3372,7 @@ async def cb_user_stats_traffic_period(callback: CallbackQuery) -> None:
             return
 
         # Получаем статистику трафика
-        traffic_data = await internal_api_client.get_user_traffic_stats(user_uuid, start, end)
+        traffic_data = await internal_api_client.get_user_traffic_stats(await data_access.resolve_panel_user_id(user_uuid), start, end)
         
         # Логируем структуру ответа для отладки
         logger.info("User traffic stats API response: type=%s, keys=%s", type(traffic_data).__name__, list(traffic_data.keys()) if isinstance(traffic_data, dict) else "N/A")
@@ -3480,7 +3472,7 @@ async def cb_user_stats_nodes_period(callback: CallbackQuery) -> None:
         user_info = user.get("response", user)
 
         # Получаем доступные ноды пользователя
-        nodes_data = await internal_api_client.get_user_accessible_nodes(user_uuid)
+        nodes_data = await internal_api_client.get_user_accessible_nodes(await data_access.resolve_panel_user_id(user_uuid))
         nodes = nodes_data.get("response", {}).get("nodes", [])
 
         if not nodes:
@@ -3585,7 +3577,7 @@ async def cb_user_stats_nodes_period(callback: CallbackQuery) -> None:
                             if not isinstance(top_user, dict):
                                 continue
                             # Пробуем разные поля для UUID пользователя
-                            top_user_uuid = top_user.get("userUuid", top_user.get("uuid", ""))
+                            top_user_uuid = top_user.get("id", top_user.get("userId", top_user.get("userUuid", top_user.get("uuid", ""))))
                             if top_user_uuid == user_uuid:
                                 # Пробуем разные поля для трафика
                                 user_traffic = top_user.get("trafficBytes", top_user.get("traffic", top_user.get("total", 0)))
@@ -3651,7 +3643,7 @@ async def cb_user_hwid_menu(callback: CallbackQuery) -> None:
         hwid_limit_display = _("hwid.unlimited") if not hwid_limit else str(hwid_limit)
         
         # Получаем устройства пользователя
-        devices_data = await internal_api_client.get_user_hwid_devices(user_uuid)
+        devices_data = await internal_api_client.get_user_hwid_devices(await data_access.resolve_panel_user_id(user_uuid))
         devices = devices_data.get("response", {}).get("devices", [])
         
         lines = [
@@ -3716,7 +3708,7 @@ async def cb_user_hwid_devices(callback: CallbackQuery) -> None:
         hwid_limit_display = _("hwid.unlimited") if not hwid_limit else str(hwid_limit)
         
         # Получаем устройства пользователя
-        devices_data = await internal_api_client.get_user_hwid_devices(user_uuid)
+        devices_data = await internal_api_client.get_user_hwid_devices(await data_access.resolve_panel_user_id(user_uuid))
         devices = devices_data.get("response", {}).get("devices", [])
         
         lines = [
@@ -3780,7 +3772,7 @@ async def cb_hwid_delete(callback: CallbackQuery, admin: BotAdmin) -> None:
     
     try:
         # Получаем список устройств, чтобы найти HWID по индексу
-        devices_data = await internal_api_client.get_user_hwid_devices(user_uuid)
+        devices_data = await internal_api_client.get_user_hwid_devices(await data_access.resolve_panel_user_id(user_uuid))
         devices = devices_data.get("response", {}).get("devices", [])
         
         if device_idx < 0 or device_idx >= len(devices):
@@ -3792,7 +3784,7 @@ async def cb_hwid_delete(callback: CallbackQuery, admin: BotAdmin) -> None:
             await callback.answer(_("errors.generic"), show_alert=True)
             return
         
-        await internal_api_client.delete_user_hwid_device(user_uuid, hwid)
+        await internal_api_client.delete_user_hwid_device(await data_access.resolve_panel_user_id(user_uuid), hwid)
         await callback.answer(_("hwid.deleted"), show_alert=True)
         # Обновляем список устройств - вызываем функцию напрямую
         # Получаем информацию о пользователе
@@ -3803,7 +3795,7 @@ async def cb_hwid_delete(callback: CallbackQuery, admin: BotAdmin) -> None:
         hwid_limit_display = _("hwid.unlimited") if not hwid_limit else str(hwid_limit)
         
         # Получаем обновленный список устройств
-        devices_data = await internal_api_client.get_user_hwid_devices(user_uuid)
+        devices_data = await internal_api_client.get_user_hwid_devices(await data_access.resolve_panel_user_id(user_uuid))
         devices = devices_data.get("response", {}).get("devices", [])
         
         lines = [
@@ -3858,7 +3850,7 @@ async def cb_hwid_delete_all(callback: CallbackQuery, admin: BotAdmin) -> None:
     back_to = _get_user_detail_back_target(callback.from_user.id)
     
     try:
-        await internal_api_client.delete_all_user_hwid_devices(user_uuid)
+        await internal_api_client.delete_all_user_hwid_devices(await data_access.resolve_panel_user_id(user_uuid))
         await callback.answer(_("hwid.all_deleted"), show_alert=True)
         # Обновляем список устройств - вызываем функцию напрямую
         # Получаем информацию о пользователе
@@ -3869,7 +3861,7 @@ async def cb_hwid_delete_all(callback: CallbackQuery, admin: BotAdmin) -> None:
         hwid_limit_display = _("hwid.unlimited") if not hwid_limit else str(hwid_limit)
         
         # Получаем обновленный список устройств
-        devices_data = await internal_api_client.get_user_hwid_devices(user_uuid)
+        devices_data = await internal_api_client.get_user_hwid_devices(await data_access.resolve_panel_user_id(user_uuid))
         devices = devices_data.get("response", {}).get("devices", [])
         
         lines = [
@@ -3906,5 +3898,3 @@ async def cb_hwid_delete_all(callback: CallbackQuery, admin: BotAdmin) -> None:
     except ApiClientError:
         logger.exception("Failed to delete all HWID devices user_uuid=%s actor_id=%s", user_uuid, callback.from_user.id)
         await callback.message.edit_text(_("errors.generic"), reply_markup=nav_keyboard(back_to))
-
-

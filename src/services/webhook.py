@@ -12,7 +12,6 @@ from aiogram import Bot
 from src.config import get_settings
 from src.handlers.state import BOT_CREATING_USERS
 from shared.api_client import api_client, NotFoundError
-from shared.database import db_service
 from shared.sync import sync_service
 from shared.logger import logger
 from src.utils.notifications import (
@@ -23,7 +22,10 @@ from src.utils.notifications import (
     send_error_notification,
     send_crm_notification,
     send_generic_notification,
+    unknown_event_card,
 )
+from src.utils.i18n import tr
+from shared.tg_card import Card, b, code, copy
 app = FastAPI(title="Remnawave Admin Webhook")
 
 # One-time warning about missing webhook secret
@@ -47,8 +49,11 @@ async def catch_invalid_requests(request: Request, call_next):
             # Некорректный метод - возвращаем 405 без логирования
             return JSONResponse(status_code=405, content={"error": "Method not allowed"})
         
-        # Проверяем путь - если это не наш endpoint, возвращаем 404 без логирования
-        if request.url.path not in ["/webhook", "/webhook/health", "/webhook/test", "/"]:
+        # Проверяем путь - если это не наш endpoint, возвращаем 404 без логирования.
+        # /internal/* — колбэки бэкенда из bot_callbacks.py: run_webhook_server()
+        # подключает их к этому же приложению, секрет они проверяют сами.
+        if (request.url.path not in ["/webhook", "/webhook/health", "/webhook/test", "/"]
+                and not request.url.path.startswith("/internal/")):
             # Для корневого пути возвращаем простой ответ
             if request.url.path == "/":
                 return JSONResponse(status_code=200, content={"service": "remnawave-admin-webhook", "status": "ok"})
@@ -115,21 +120,18 @@ def verify_webhook_secret(request: Request, body: bytes) -> bool:
         request.headers.get("X-REMNAWAVE-SIGNATURE")
     )
     
-    # Логируем все заголовки для отладки (без секретных данных)
-    all_headers = dict(request.headers)
-    logger.debug("Webhook request headers: %s", {k: v for k, v in all_headers.items() if k.lower() not in ['x-remnawave-signature']})
-    
     if not signature:
+        # Заголовки логируем только при проблеме — на каждый успешный вебхук
+        # они превращали docker-логи в простыню
         logger.error(
             "X-Remnawave-Signature header missing. Available headers: %s. "
             "Проверьте, что в панели Remnawave установлена переменная WEBHOOK_SECRET_HEADER",
             list(request.headers.keys())
         )
         return False
-    
+
     # Метод 1: Простое сравнение строк (для обратной совместимости) — тайминг-безопасно
     if hmac.compare_digest(signature, settings.webhook_secret):
-        logger.debug("Webhook signature verified using simple string comparison")
         return True
     
     # Метод 2: HMAC-SHA256 подпись от тела запроса
@@ -145,7 +147,6 @@ def verify_webhook_secret(request: Request, body: bytes) -> bool:
         is_valid = hmac.compare_digest(expected_signature, signature)
         
         if is_valid:
-            logger.debug("Webhook signature verified using HMAC-SHA256")
             return True
         else:
             logger.error(
@@ -247,7 +248,10 @@ async def remnawave_webhook(request: Request):
         try:
             diff_result = await sync_service.handle_webhook_event(event, event_data)
         except Exception as sync_exc:
-            logger.warning("Failed to sync webhook event to database: %s", sync_exc)
+            # рассинхрон локальной БД с панелью — это ошибка, и без трейса
+            # её причину не восстановить
+            logger.error("Failed to sync webhook event %s to database: %s",
+                         event, sync_exc, exc_info=True)
         
         # Обрабатываем события по категориям
         if event.startswith("user."):
@@ -262,14 +266,11 @@ async def remnawave_webhook(request: Request):
             await _handle_error_event(bot, event, event_data)
         elif event.startswith("crm."):
             await _handle_crm_event(bot, event, event_data)
+        elif event.startswith("torrent_blocker."):
+            await _handle_torrent_blocker_event(bot, event, event_data)
         else:
             logger.debug("Unknown event type: %s", event)
-            await send_generic_notification(
-                bot=bot,
-                title="Неизвестное событие",
-                message=f"Получено событие: <code>{_esc(event)}</code>\n\nДанные: <code>{_esc(str(event_data)[:200])}</code>",
-                emoji="❓",
-            )
+            await send_generic_notification(bot=bot, card=unknown_event_card(event, event_data))
         
         return JSONResponse(
             status_code=200,
@@ -304,8 +305,8 @@ async def _handle_user_event(bot: Bot, event: str, event_data: dict, diff_result
         logger.warning("User data not found in webhook payload")
         return
     
-    # Извлекаем UUID пользователя
-    user_uuid = event_data.get("uuid")
+    # Извлекаем UUID пользователя (v2) или числовой id (panel v3)
+    user_uuid = event_data.get("uuid") or event_data.get("id")
     
     if not user_uuid:
         logger.warning("User UUID not found in webhook data")
@@ -361,7 +362,6 @@ async def _handle_user_event(bot: Bot, event: str, event_data: dict, diff_result
         old_user_info = diff_result.get("old_data")
         changes = diff_result.get("changes")
     
-    logger.debug("User notification: event=%s action=%s uuid=%s", event, action, user_uuid)
     
     subscription_url = None
     if action == "created":
@@ -404,6 +404,38 @@ async def _handle_node_event(bot: Bot, event: str, event_data: dict, diff_result
         old_node_data=old_node_data,
         changes=changes,
     )
+
+
+async def _handle_torrent_blocker_event(bot: Bot, event: str, event_data: dict) -> None:
+    """Отчёты плагина torrent-blocker с ноды.
+
+    Панель шлёт их вебхуком, а под наши префиксы событие не подходило и
+    падало в общую ветку: владелец получал «Неизвестное событие» с куском
+    сырого словаря вместо человеческого текста.
+    """
+    data = event_data if isinstance(event_data, dict) else {}
+    node = data.get("node")
+    node_name = str(node.get("name") or "").strip() if isinstance(node, dict) else ""
+
+    # Человек один, а полей под него в отчёте два: username и email. Берём
+    # первое непустое — иначе в уведомлении дважды подряд идёт строка
+    # «Пользователь» с разными написаниями одного и того же абонента.
+    who = data.get("username") or data.get("email")
+
+    # Состав отчёта у плагина меняется от версии к версии, поэтому берём то,
+    # что есть, и не пытаемся угадать полную схему.
+    card = Card(tr("notify.torrent_blocker.title"))
+    card.fields([
+        (tr("notify.torrent_blocker.node"), b(node_name) if node_name else None),
+        (tr("notify.torrent_blocker.user"), copy(who)),
+        # кто и куда — копируются касанием, служебные поля — просто текстом
+        *((tr(f"notify.torrent_blocker.{key}"), copy(data.get(key))) for key in ("ip", "destination")),
+        *((tr(f"notify.torrent_blocker.{key}"), code(str(data[key])) if data.get(key) else None)
+          for key in ("action", "reason")),
+    ])
+    if not card:
+        card.text(tr("notify.torrent_blocker.empty"))
+    await send_generic_notification(bot=bot, card=card.stamp())
 
 
 async def _handle_service_event(bot: Bot, event: str, event_data: dict) -> None:
@@ -453,9 +485,6 @@ async def _handle_crm_event(bot: Bot, event: str, event_data: dict) -> None:
     )
 
 
-from src.utils.formatters import _esc  # noqa: E402
-
-
 @app.get("/webhook/health")
 async def webhook_health():
     """Проверка здоровья webhook сервера."""
@@ -486,7 +515,8 @@ async def test_webhook(request: Request):
         
         # Получаем данные пользователя из API
         try:
-            user = await api_client.get_user_by_uuid(user_uuid)
+            from shared.data_access import resolve_panel_user_id
+            user = await api_client.get_user_by_id(await resolve_panel_user_id(user_uuid))
         except NotFoundError:
             raise HTTPException(status_code=404, detail="User not found")
         

@@ -3,6 +3,7 @@ Database base class — connection pool, schema init, migrations.
 """
 import asyncio
 import json
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -20,7 +21,8 @@ from shared.metrics import VIOLATIONS_DETECTED, SYNC_RUNS
 SCHEMA_SQL = """
 -- Пользователи (основные данные для быстрого поиска)
 CREATE TABLE IF NOT EXISTS users (
-    uuid UUID PRIMARY KEY,
+    uuid UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id BIGINT,
     short_uuid VARCHAR(16),
     username VARCHAR(255),
     subscription_uuid UUID,
@@ -47,6 +49,7 @@ CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
 CREATE INDEX IF NOT EXISTS idx_users_short_uuid ON users(short_uuid);
 CREATE INDEX IF NOT EXISTS idx_users_subscription_uuid ON users(subscription_uuid);
 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_id ON users(id);
 
 -- Ноды
 CREATE TABLE IF NOT EXISTS nodes (
@@ -97,18 +100,24 @@ CREATE TABLE IF NOT EXISTS node_metrics_snapshots (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_nms_node_created ON node_metrics_snapshots(node_uuid, created_at);
+-- Индекса (node_uuid, created_at) здесь нет намеренно: все запросы к таблице
+-- начинаются с диапазона времени, а node_uuid идёт вторым условием или уходит
+-- в GROUP BY, поэтому планировщик всегда берёт idx_nms_created_at. На живой
+-- установке тот индекс весил 81 МБ при нуле сканов, а снимки метрик пишутся
+-- непрерывно со всех нод — каждая вставка дописывала его впустую (снят в 0104).
 
 -- Торрент-события
 CREATE TABLE IF NOT EXISTS torrent_events (
     id BIGSERIAL PRIMARY KEY,
     user_uuid UUID NOT NULL,
+    user_id BIGINT,
     node_uuid UUID NOT NULL,
     ip_address VARCHAR(45) NOT NULL,
     destination VARCHAR(255) NOT NULL,
     inbound_tag VARCHAR(100) DEFAULT '',
     outbound_tag VARCHAR(100) DEFAULT 'TORRENT',
-    detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    detected_by VARCHAR(32) NOT NULL DEFAULT 'xray_routing'
 );
 CREATE INDEX IF NOT EXISTS idx_te_user_date ON torrent_events(user_uuid, detected_at);
 CREATE INDEX IF NOT EXISTS idx_te_detected ON torrent_events(detected_at);
@@ -142,6 +151,7 @@ CREATE TABLE IF NOT EXISTS config_profiles (
 -- Трафик пользователей по нодам (синхронизируется из Remnawave API)
 CREATE TABLE IF NOT EXISTS user_node_traffic (
     user_uuid UUID REFERENCES users(uuid) ON DELETE CASCADE,
+    user_id BIGINT,
     node_uuid UUID REFERENCES nodes(uuid) ON DELETE CASCADE,
     traffic_bytes BIGINT NOT NULL DEFAULT 0,
     synced_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -164,6 +174,7 @@ CREATE TABLE IF NOT EXISTS sync_metadata (
 CREATE TABLE IF NOT EXISTS user_connections (
     id SERIAL PRIMARY KEY,
     user_uuid UUID REFERENCES users(uuid) ON DELETE CASCADE,
+    user_id BIGINT,
     ip_address INET,
     node_uuid UUID REFERENCES nodes(uuid) ON DELETE SET NULL,
     connected_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
@@ -171,15 +182,31 @@ CREATE TABLE IF NOT EXISTS user_connections (
     device_info JSONB
 );
 
-CREATE INDEX IF NOT EXISTS idx_user_connections_user ON user_connections(user_uuid, connected_at DESC);
-CREATE INDEX IF NOT EXISTS idx_user_connections_ip ON user_connections(ip_address);
-CREATE INDEX IF NOT EXISTS idx_user_connections_node ON user_connections(node_uuid);
-CREATE INDEX IF NOT EXISTS idx_user_connections_user_active ON user_connections(user_uuid, disconnected_at, connected_at DESC);
+-- Индексы user_connections нужны, только пока таблица не партиционирована.
+-- После alembic 0069 ту же роль играют idx_uc_part_*, а второй набор с теми же
+-- колонками бьёт дважды: disconnected_at попадает в индекс, поэтому апдейт
+-- отключения перестаёт быть HOT и пишется во все индексы разом. Схема
+-- выполняется при каждом старте, а IF NOT EXISTS здесь не спасает — имена у
+-- наборов разные, и дубли создавались заново после каждого перезапуска.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_partitioned_table pt
+        JOIN pg_class c ON c.oid = pt.partrelid
+        WHERE c.relname = 'user_connections'
+    ) THEN
+        CREATE INDEX IF NOT EXISTS idx_user_connections_user ON user_connections(user_uuid, connected_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_user_connections_ip ON user_connections(ip_address);
+        CREATE INDEX IF NOT EXISTS idx_user_connections_node ON user_connections(node_uuid);
+        CREATE INDEX IF NOT EXISTS idx_user_connections_user_active ON user_connections(user_uuid, disconnected_at, connected_at DESC);
+    END IF;
+END $$;
 
 -- HWID устройства пользователей
 CREATE TABLE IF NOT EXISTS user_hwid_devices (
     id SERIAL PRIMARY KEY,
     user_uuid UUID NOT NULL,
+    user_id BIGINT,
     hwid VARCHAR(255) NOT NULL,
     platform VARCHAR(50),
     os_version VARCHAR(100),
@@ -188,10 +215,14 @@ CREATE TABLE IF NOT EXISTS user_hwid_devices (
     user_agent TEXT,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    synced_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    synced_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    -- проставлено, если устройство отвязали: строка остаётся, чтобы HWID
+    -- помнил всех, кого на нём видели (детект повторных триалов)
+    removed_at TIMESTAMP WITH TIME ZONE
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_hwid_devices_user_hwid ON user_hwid_devices(user_uuid, hwid);
+CREATE INDEX IF NOT EXISTS idx_hwid_devices_hwid_removed ON user_hwid_devices(hwid, removed_at);
 CREATE INDEX IF NOT EXISTS idx_hwid_devices_user_uuid ON user_hwid_devices(user_uuid);
 CREATE INDEX IF NOT EXISTS idx_hwid_devices_platform ON user_hwid_devices(platform);
 CREATE INDEX IF NOT EXISTS idx_hwid_devices_hwid ON user_hwid_devices(hwid);
@@ -203,8 +234,19 @@ CREATE INDEX IF NOT EXISTS idx_violations_reasons_gin ON violations USING GIN(re
 -- Индексы для violation_whitelist (таблица создаётся через Alembic)
 CREATE INDEX IF NOT EXISTS idx_violation_whitelist_user ON violation_whitelist(user_uuid);
 
--- Partial-индексы для cleanup-запросов (ускоряют DELETE старых записей)
-CREATE INDEX IF NOT EXISTS idx_uc_cleanup ON user_connections(connected_at) INCLUDE (id) WHERE disconnected_at IS NOT NULL;
+-- Partial-индексы для cleanup-запросов (ускоряют DELETE старых записей).
+-- На партиционированной таблице старьё уходит вместе с партицией, поэтому
+-- idx_uc_cleanup там не нужен: сканов у него нет, а запись он утяжеляет.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_partitioned_table pt
+        JOIN pg_class c ON c.oid = pt.partrelid
+        WHERE c.relname = 'user_connections'
+    ) THEN
+        CREATE INDEX IF NOT EXISTS idx_uc_cleanup ON user_connections(connected_at) INCLUDE (id) WHERE disconnected_at IS NOT NULL;
+    END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS idx_violations_cleanup ON violations(detected_at) INCLUDE (id) WHERE action_taken IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_nms_created_at ON node_metrics_snapshots(created_at);
 
@@ -213,6 +255,20 @@ CREATE INDEX IF NOT EXISTS idx_nms_created_at ON node_metrics_snapshots(created_
 -- admin_permissions table is managed by Alembic migration 0009
 CREATE INDEX IF NOT EXISTS idx_admin_permissions_role_id ON admin_permissions(role_id);
 """
+
+
+def _pin_process_utc() -> None:
+    """Перевести процесс в UTC — ради asyncpg.
+
+    Весь код хранит время как naive UTC, а asyncpg кодирует naive datetime
+    в timestamptz как локальное время процесса (pgproto/codecs/datetime.pyx:
+    ``obj.astimezone(utc)``). С TZ≠UTC в контейнере каждая такая метка
+    уезжала бы на смещение пояса: при Europe/Samara connected_at отставал
+    на четыре часа, окна «за последний час» пустели, радар слал нули.
+    """
+    os.environ["TZ"] = "UTC"
+    if hasattr(time, "tzset"):  # только POSIX; в контейнере есть всегда
+        time.tzset()
 
 
 class DatabaseBase:
@@ -249,7 +305,7 @@ class DatabaseBase:
             max_retries: Maximum number of connection attempts (default 5).
             retry_delay: Initial delay between retries in seconds, doubles each attempt.
         """
-        import os
+        _pin_process_utc()
 
         # Get database URL: parameter > env var > settings (fallback)
         if not database_url:
@@ -346,14 +402,17 @@ class DatabaseBase:
             logger.debug("Database schema initialized")
 
     # Whitelist of valid column names for ALTER TABLE migrations
-    _SAFE_HWID_COLUMNS = frozenset({"device_model", "user_agent"})
+    _SAFE_HWID_COLUMNS = frozenset({"device_model", "user_agent", "removed_at"})
     _SAFE_USER_COLUMNS = frozenset({"tag", "description", "traffic_limit_strategy", "external_squad_uuid"})
     _SAFE_HOST_COLUMNS = frozenset({"is_hidden", "tag", "security_layer", "server_description", "view_position"})
 
     async def _run_migrations(self, conn) -> None:
         """Apply incremental migrations for existing tables."""
         # Add device_model and user_agent columns to user_hwid_devices if missing
-        for col, col_type in [("device_model", "VARCHAR(255)"), ("user_agent", "TEXT")]:
+        # removed_at дублирует alembic 0101 намеренно: обращения к колонке идут из
+        # синка, который может стартовать раньше, чем доедут миграции
+        for col, col_type in [("device_model", "VARCHAR(255)"), ("user_agent", "TEXT"),
+                              ("removed_at", "TIMESTAMP WITH TIME ZONE")]:
             if col not in self._SAFE_HWID_COLUMNS:
                 logger.warning("Skipping unknown column: %s", col)
                 continue
@@ -406,6 +465,41 @@ class DatabaseBase:
             if not exists:
                 await conn.execute(f"ALTER TABLE hosts ADD COLUMN {col} {col_type}")
                 logger.info("Migration: added column %s to hosts", col)
+
+        # v3.0.0: Panel numeric user id (users.id + user_id on children).
+        # Аналог alembic-миграции 0092 для инсталляций без alembic.
+        user_id_tables = (
+            "user_connections", "user_hwid_devices", "violations",
+            "violation_whitelist", "torrent_events", "subscription_request_history",
+            "user_baselines", "user_node_traffic_history", "user_node_traffic",
+        )
+        for table in user_id_tables:
+            try:
+                exists = await conn.fetchval(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_name = $1 AND column_name = 'user_id'",
+                    table,
+                )
+                if not exists:
+                    await conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS user_id BIGINT")
+                    logger.info("Migration: added column user_id to %s", table)
+            except Exception as e:
+                logger.warning("Migration: skip user_id column on %s: %s", table, e)
+        await conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_id ON users(id)")
+
+        # v3.1.0: правило SRR, обработавшее запрос подписки.
+        # Аналог alembic-миграции 0093 для инсталляций без alembic.
+        try:
+            await conn.execute(
+                "ALTER TABLE subscription_request_history "
+                "ADD COLUMN IF NOT EXISTS srr_response_type VARCHAR(64)"
+            )
+            await conn.execute(
+                "ALTER TABLE subscription_request_history "
+                "ADD COLUMN IF NOT EXISTS srr_rule_name VARCHAR(255)"
+            )
+        except Exception as e:
+            logger.warning("Migration: skip SRR columns on subscription_request_history: %s", e)
 
         # v2.6.0: Add new indexes (safe with IF NOT EXISTS)
         await conn.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL")
@@ -519,6 +613,16 @@ def _db_row_to_api_format(row) -> Dict[str, Any]:
                 val = row_dict.get(field)
                 if val is not None:
                     result["createdByAdminId"] = val
+            if row_dict.get("is_external"):
+                # Свой сервер живёт без панели: raw_data никто не обновляет,
+                # связь считается по свежести метрик агента и лежит в столбце.
+                result["isExternal"] = True
+                result["isConnected"] = bool(row_dict.get("is_connected"))
+            # Panel v3 identifies users by numeric id and sends no uuid —
+            # overlay the local uuid column so the API contract (and the
+            # frontend's user-scoped routes) keeps working.
+            if "uuid" not in result and row_dict.get("uuid") is not None:
+                result["uuid"] = str(row_dict["uuid"])
             return result
 
     # Fallback: build from row fields (convert snake_case to camelCase)
@@ -543,6 +647,7 @@ def _db_row_to_api_format(row) -> Dict[str, Any]:
         "port": "port",
         "is_disabled": "isDisabled",
         "is_connected": "isConnected",
+        "is_external": "isExternal",
         "remark": "remark",
         "created_by_admin_id": "createdByAdminId",
     }

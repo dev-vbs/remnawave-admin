@@ -10,6 +10,7 @@ import { useTranslation } from 'react-i18next'
 import { usePermissionStore } from '@/store/permissionStore'
 import { notificationsApi, type Notification } from '@/api/notifications'
 import { cn } from '@/lib/utils'
+import { useOpenNotification } from '@/lib/useOpenNotification'
 import client from '@/api/client'
 import { toast } from 'sonner'
 
@@ -42,6 +43,7 @@ export default function Header({ onMenuToggle, onSearchClick }: HeaderProps) {
   const queryClient = useQueryClient()
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const dropdownRef = useRef<HTMLDivElement>(null)
+  const openNotification = useOpenNotification()
 
   // Unread count
   const { data: unreadData } = useQuery({
@@ -127,7 +129,7 @@ export default function Header({ onMenuToggle, onSearchClick }: HeaderProps) {
 
   return (
     <header
-      className="h-16 flex items-center justify-between px-4 md:px-6 animate-fade-in relative z-40 backdrop-blur-sm pt-safe pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] [&::after]:content-[''] [&::after]:absolute [&::after]:bottom-0 [&::after]:inset-x-0 [&::after]:h-px [&::after]:bg-gradient-to-r [&::after]:from-transparent [&::after]:via-[rgba(var(--glow-rgb),0.12)] [&::after]:to-transparent"
+      className="layout-header h-16 flex items-center justify-between px-4 md:px-6 animate-fade-in relative z-40 backdrop-blur-sm pt-safe pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] [&::after]:content-[''] [&::after]:absolute [&::after]:bottom-0 [&::after]:inset-x-0 [&::after]:h-px [&::after]:bg-gradient-to-r [&::after]:from-transparent [&::after]:via-[rgba(var(--glow-rgb),0.12)] [&::after]:to-transparent"
     >
       {/* Left side: hamburger + search */}
       <div className="flex items-center gap-3 flex-1">
@@ -268,10 +270,8 @@ export default function Header({ onMenuToggle, onSearchClick }: HeaderProps) {
                       <button
                         key={n.id}
                         onClick={() => {
-                          if (n.link) {
-                            navigate(n.link)
-                            setDropdownOpen(false)
-                          }
+                          openNotification(n, '/notifications')
+                          setDropdownOpen(false)
                         }}
                         className={cn(
                           'w-full text-left px-4 py-3 hover:bg-[var(--glass-bg-hover)] transition-all border-l-2',

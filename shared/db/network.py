@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from shared import timefmt
 from shared.logger import logger
 from shared.db._base import _parse_timestamp
 from shared.db_schema import (
@@ -17,6 +18,94 @@ from shared.db_schema import (
     NODE_TRAFFIC_SNAPSHOTS_TABLE, ONLINE_USERS_SNAPSHOTS_TABLE, ADMIN_ACCESS_POLICIES_TABLE,
 )
 from shared.db_query import select_sql, insert_sql, update_sql, delete_sql
+
+
+def _load_trial_settings() -> Tuple[List[str], List[str]]:
+    """Читает настройки определения триальности: теги + internal squad'ы.
+
+    Возвращает (trial_tags, trial_squads) — обе в нижнем регистре.
+    """
+    from shared.config_service import config_service
+
+    trial_tags_raw = config_service.get("violations_trial_tags", "trial") or ""
+    trial_tags = [t.strip().lower() for t in str(trial_tags_raw).split(",") if t.strip()]
+
+    trial_squads_raw = config_service.get("violations_trial_squad_uuids", "[]")
+    trial_squads: List[str] = []
+    try:
+        parsed = json.loads(trial_squads_raw)
+        if isinstance(parsed, list):
+            trial_squads = [s.strip().lower() for s in parsed if isinstance(s, str) and s.strip()]
+    except (ValueError, TypeError):
+        pass
+
+    return trial_tags, trial_squads
+
+
+def _is_trial_user(
+    tag: Optional[str],
+    raw_data: Any,
+    trial_tags: List[str],
+    trial_squads: List[str],
+) -> bool:
+    """Триальный ли пользователь — по тегу либо по активному internal squad."""
+    user_tag = (tag or "").strip().lower()
+    if user_tag and user_tag in trial_tags:
+        return True
+
+    if not trial_squads or not raw_data:
+        return False
+
+    if isinstance(raw_data, str):
+        try:
+            raw_data = json.loads(raw_data)
+        except (ValueError, TypeError):
+            return False
+
+    if not isinstance(raw_data, dict):
+        return False
+
+    user_squads = raw_data.get("activeInternalSquads") or []
+    if not isinstance(user_squads, list):
+        return False
+
+    for sq in user_squads:
+        if isinstance(sq, str) and sq.strip().lower() in trial_squads:
+            return True
+        # Панель v3 отдаёт сквады объектами {uuid, name}, а не строками
+        if isinstance(sq, dict):
+            sq_uuid = str(sq.get("uuid") or "").strip().lower()
+            if sq_uuid and sq_uuid in trial_squads:
+                return True
+
+    return False
+
+
+def _subscription_is_active(expire_at: Any, status: Optional[str] = None) -> bool:
+    """Подписка живая: срок не истёк и статус не отключён вручную."""
+    if status and status.upper() in ("DISABLED", "LIMITED", "EXPIRED"):
+        return False
+    if not expire_at:
+        return False
+    if hasattr(expire_at, 'tzinfo') and expire_at.tzinfo is None:
+        expire_at = expire_at.replace(tzinfo=timezone.utc)
+    try:
+        return expire_at > datetime.now(timezone.utc)
+    except TypeError:
+        return False
+
+
+def _bucket_sql(col: str, bucket_minutes: int) -> str:
+    """Начало корзины для графиков. Сутки режутся по часам панели, а не по
+    UTC; час и больше — целыми часами; меньше часа — по N минут внутри часа."""
+    if bucket_minutes >= 1440:
+        z = timefmt.sql_zone()
+        return f"(date_trunc('day', {col} AT TIME ZONE {z}) AT TIME ZONE {z})"
+    if bucket_minutes >= 60:
+        return f"date_trunc('hour', {col})"
+    step = max(1, int(bucket_minutes))
+    return (f"(date_trunc('hour', {col}) + INTERVAL '1 minute' * "
+            f"({step} * FLOOR(EXTRACT(MINUTE FROM {col}) / {step})))")
 
 
 class NetworkMixin:
@@ -32,7 +121,7 @@ class NetworkMixin:
             user_uuid: UUID пользователя
         
         Returns:
-            Количество устройств пользователя
+            Лимит устройств пользователя (0 — безлимит)
         """
         if not self.is_connected:
             return 1  # По умолчанию 1 устройство
@@ -57,14 +146,13 @@ class NetworkMixin:
                         # Проверяем различные возможные поля с данными об устройствах
                         response = raw_data.get("response", raw_data)
 
-                        # Основное поле - hwidDeviceLimit (лимит HWID устройств)
+                        # Основное поле - hwidDeviceLimit (лимит HWID устройств).
+                        # 0 — безлимит, отдаём как есть: базу не меньше 1 детектор
+                        # берёт сам, а превышению лимита нужен настоящий
                         hwid_device_limit = response.get("hwidDeviceLimit")
                         if hwid_device_limit is not None:
-                            # 0 означает безлимит, но для расчёта используем 1
                             limit = int(hwid_device_limit)
-                            if limit == 0:
-                                return 1  # Безлимит - используем 1 как базу
-                            return max(1, limit)
+                            return 0 if limit == 0 else max(1, limit)
 
                         # Fallback: devicesCount (старый формат)
                         devices_count = response.get("devicesCount")
@@ -516,7 +604,17 @@ class NetworkMixin:
                         app_version = COALESCE(EXCLUDED.app_version, {USER_HWID_DEVICES_TABLE}.app_version),
                         user_agent = COALESCE(EXCLUDED.user_agent, {USER_HWID_DEVICES_TABLE}.user_agent),
                         updated_at = COALESCE(EXCLUDED.updated_at, NOW()),
-                        synced_at = NOW()
+                        synced_at = NOW(),
+                        -- вернулось на тот же аккаунт: обычная переустановка,
+                        -- а не новый владелец — снимаем пометку об отвязке
+                        removed_at = NULL
+                    WHERE {USER_HWID_DEVICES_TABLE}.removed_at IS NOT NULL
+                       OR {USER_HWID_DEVICES_TABLE}.platform IS DISTINCT FROM COALESCE(EXCLUDED.platform, {USER_HWID_DEVICES_TABLE}.platform)
+                       OR {USER_HWID_DEVICES_TABLE}.os_version IS DISTINCT FROM COALESCE(EXCLUDED.os_version, {USER_HWID_DEVICES_TABLE}.os_version)
+                       OR {USER_HWID_DEVICES_TABLE}.device_model IS DISTINCT FROM COALESCE(EXCLUDED.device_model, {USER_HWID_DEVICES_TABLE}.device_model)
+                       OR {USER_HWID_DEVICES_TABLE}.app_version IS DISTINCT FROM COALESCE(EXCLUDED.app_version, {USER_HWID_DEVICES_TABLE}.app_version)
+                       OR {USER_HWID_DEVICES_TABLE}.user_agent IS DISTINCT FROM COALESCE(EXCLUDED.user_agent, {USER_HWID_DEVICES_TABLE}.user_agent)
+                       OR {USER_HWID_DEVICES_TABLE}.updated_at IS DISTINCT FROM COALESCE(EXCLUDED.updated_at, {USER_HWID_DEVICES_TABLE}.updated_at)
                     """,
                     user_uuid, hwid, platform, os_version, device_model, app_version,
                     user_agent, created_at, updated_at
@@ -540,10 +638,12 @@ class NetworkMixin:
         try:
             async with self.acquire() as conn:
                 result = await conn.execute(
-                    delete_sql(USER_HWID_DEVICES_TABLE, "user_uuid = $1 AND hwid = $2"),
+                    f"""UPDATE {USER_HWID_DEVICES_TABLE}
+                            SET removed_at = NOW()
+                          WHERE user_uuid = $1 AND hwid = $2 AND removed_at IS NULL""",
                     user_uuid, hwid
                 )
-                return "DELETE" in result
+                return "UPDATE" in result
 
         except Exception as e:
             logger.error("Error deleting HWID device for user %s: %s", user_uuid, e, exc_info=True)
@@ -551,13 +651,17 @@ class NetworkMixin:
 
     async def delete_hwid_devices_except_users(self, user_uuids: List[str]) -> int:
         """
-        Удалить HWID-записи всех юзеров, которых НЕТ в списке.
+        Пометить отвязанными HWID-записи всех юзеров, которых НЕТ в списке.
 
         Используется полным синком: юзер, у которого в панели удалили последнее
         устройство, не попадает в выдачу API вообще — per-user синк его не чистит.
 
+        Именно сюда и уезжал абузер триалов: он удаляет все свои устройства,
+        аккаунт пропадает из выдачи панели, и полный синк дочищал за ним следы.
+        Теперь строки остаются с ``removed_at``.
+
         Returns:
-            Количество удалённых записей
+            Количество помеченных записей
         """
         if not self.is_connected or not user_uuids:
             return 0
@@ -565,10 +669,13 @@ class NetworkMixin:
         try:
             async with self.acquire() as conn:
                 result = await conn.execute(
-                    delete_sql(USER_HWID_DEVICES_TABLE, "NOT (user_uuid = ANY($1::uuid[]))"),
+                    f"""UPDATE {USER_HWID_DEVICES_TABLE}
+                            SET removed_at = NOW()
+                          WHERE NOT (user_uuid = ANY($1::uuid[]))
+                            AND removed_at IS NULL""",
                     list(user_uuids),
                 )
-                if result and "DELETE" in result:
+                if result and "UPDATE" in result:
                     try:
                         return int(result.split()[1])
                     except (IndexError, ValueError):
@@ -576,15 +683,18 @@ class NetworkMixin:
                 return 0
 
         except Exception as e:
-            logger.error("Error deleting stale HWID devices: %s", e, exc_info=True)
+            logger.error("Error marking stale HWID devices removed: %s", e, exc_info=True)
             return 0
 
     async def delete_all_user_hwid_devices(self, user_uuid: str) -> int:
         """
-        Удалить все HWID устройства пользователя.
+        Отвязать все HWID устройства пользователя.
+
+        Строки не удаляются: HWID должен помнить всех, кого на нём видели,
+        иначе «сбросить устройства» становится кнопкой обхода детекта.
 
         Returns:
-            Количество удалённых записей
+            Количество помеченных записей
         """
         if not self.is_connected:
             return 0
@@ -592,11 +702,12 @@ class NetworkMixin:
         try:
             async with self.acquire() as conn:
                 result = await conn.execute(
-                    delete_sql(USER_HWID_DEVICES_TABLE, "user_uuid = $1"),
+                    f"""UPDATE {USER_HWID_DEVICES_TABLE}
+                            SET removed_at = NOW()
+                          WHERE user_uuid = $1 AND removed_at IS NULL""",
                     user_uuid
                 )
-                # Parse "DELETE X" to get count
-                if result and "DELETE" in result:
+                if result and "UPDATE" in result:
                     try:
                         return int(result.split()[1])
                     except (IndexError, ValueError):
@@ -604,12 +715,42 @@ class NetworkMixin:
                 return 0
 
         except Exception as e:
-            logger.error("Error deleting all HWID devices for user %s: %s", user_uuid, e, exc_info=True)
+            logger.error("Error removing all HWID devices for user %s: %s", user_uuid, e, exc_info=True)
             return 0
 
-    async def get_user_hwid_devices(self, user_uuid: str) -> List[Dict[str, Any]]:
+    async def purge_removed_hwid_devices(self, user_uuid: str, hwid: Optional[str] = None) -> int:
+        """Стереть отвязанные устройства юзера совсем, а не пометкой.
+
+        Отвязанные строки живут ради детекта абуза триалов, и по ним же детектор
+        связывает аккаунты дальше, когда с клиентом уже разобрались и он удалил
+        лишние устройства: нарушения приходят снова. Стереть их — решение админа
+        из карточки юзера. ``hwid`` — одно устройство, без него — все отвязанные;
+        активные не трогаются. Ошибку БД не глотаем: админ должен узнать, что
+        ничего не стёрлось.
+
+        Returns:
+            Количество стёртых записей
         """
-        Получить список HWID устройств пользователя.
+        if not self.is_connected:
+            return 0
+
+        query = (f"DELETE FROM {USER_HWID_DEVICES_TABLE} "
+                 "WHERE user_uuid = $1 AND removed_at IS NOT NULL")
+        args: List[Any] = [user_uuid]
+        if hwid:
+            query += " AND hwid = $2"
+            args.append(hwid)
+        async with self.acquire() as conn:
+            result = await conn.execute(query, *args)
+        try:
+            return int(result.split()[-1])
+        except (AttributeError, IndexError, ValueError):
+            return 0
+
+    async def get_user_hwid_devices(self, user_uuid: str,
+                                    removed: bool = False) -> List[Dict[str, Any]]:
+        """Устройства пользователя. ``removed=True`` — те, что отвязали:
+        строки остаются в таблице ради детекта абуза триалов.
 
         Returns:
             Список устройств с полями: hwid, platform, os_version, app_version, created_at, updated_at
@@ -623,8 +764,12 @@ class NetworkMixin:
                     select_sql(
                         USER_HWID_DEVICES_TABLE,
                         """hwid, platform, os_version, device_model, app_version,
-                           user_agent, created_at, updated_at""",
-                        "WHERE user_uuid = $1 ORDER BY created_at DESC",
+                           user_agent, created_at, updated_at, removed_at""",
+                        ("WHERE user_uuid = $1 AND removed_at IS NOT NULL "
+                         "ORDER BY removed_at DESC")
+                        if removed else
+                        ("WHERE user_uuid = $1 AND removed_at IS NULL "
+                         "ORDER BY created_at DESC"),
                     ),
                     user_uuid
                 )
@@ -647,7 +792,8 @@ class NetworkMixin:
         try:
             async with self.acquire() as conn:
                 result = await conn.fetchval(
-                    select_sql(USER_HWID_DEVICES_TABLE, "COUNT(*)", "WHERE user_uuid = $1"),
+                    select_sql(USER_HWID_DEVICES_TABLE, "COUNT(*)",
+                               "WHERE user_uuid = $1 AND removed_at IS NULL"),
                     user_uuid
                 )
                 return result or 0
@@ -660,10 +806,29 @@ class NetworkMixin:
         """Сохранить записи Subscription Request History. Возвращает число новых/обновлённых."""
         if not self.is_connected or not records:
             return 0
+
+        # Панель 3.x шлёт запись с числовым userId вместо userUuid. Колонка
+        # user_uuid здесь NOT NULL, поэтому резолвим id в локальные uuid одним
+        # запросом — иначе вся история молча перестала бы наполняться, а вместе
+        # с ней ослеп бы детектор нарушений, который на ней и работает.
+        pending_ids = {
+            int(r["userId"])
+            for r in records
+            if r.get("userId") is not None and not (r.get("userUuid") or r.get("user_uuid"))
+        }
+        id_to_uuid = await self.get_uuids_by_panel_ids(list(pending_ids)) if pending_ids else {}
+
         rows = []
+        unresolved = 0
         for r in records:
             rid = r.get("id") or r.get("request_id")
             uuid_val = r.get("userUuid") or r.get("user_uuid")
+            panel_id = r.get("userId") if r.get("userId") is not None else r.get("user_id")
+            if not uuid_val and panel_id is not None:
+                uuid_val = id_to_uuid.get(int(panel_id))
+                if not uuid_val:
+                    unresolved += 1
+                    continue
             request_at = r.get("requestAt") or r.get("request_at")
             if rid is None or not uuid_val or request_at is None:
                 continue
@@ -675,23 +840,33 @@ class NetworkMixin:
             rows.append((
                 int(rid),
                 str(uuid_val),
+                int(panel_id) if panel_id is not None else None,
                 r.get("requestIp") or r.get("request_ip"),
                 r.get("userAgent") or r.get("user_agent"),
                 request_at,
+                r.get("srrResponseType") or r.get("srr_response_type"),
+                r.get("srrRuleName") or r.get("srr_rule_name"),
             ))
+        if unresolved:
+            logger.debug("SRH: %d records skipped — panel user not synced yet", unresolved)
         if not rows:
             return 0
         try:
             async with self.acquire() as conn:
                 await conn.executemany(
                     f"""
-                    INSERT INTO {SUBSCRIPTION_REQUEST_HISTORY_TABLE} (id, user_uuid, request_ip, user_agent, request_at)
-                    VALUES ($1, $2, $3, $4, $5)
-                    ON CONFLICT (id) DO UPDATE SET
+                    INSERT INTO {SUBSCRIPTION_REQUEST_HISTORY_TABLE}
+                        (id, user_uuid, user_id, request_ip, user_agent, request_at,
+                         srr_response_type, srr_rule_name)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT (id, request_at) DO UPDATE SET
                         user_uuid = EXCLUDED.user_uuid,
+                        user_id = COALESCE(EXCLUDED.user_id, {SUBSCRIPTION_REQUEST_HISTORY_TABLE}.user_id),
                         request_ip = EXCLUDED.request_ip,
                         user_agent = EXCLUDED.user_agent,
                         request_at = EXCLUDED.request_at,
+                        srr_response_type = EXCLUDED.srr_response_type,
+                        srr_rule_name = EXCLUDED.srr_rule_name,
                         synced_at = NOW()
                     """,
                     rows,
@@ -716,7 +891,8 @@ class NetworkMixin:
                     rows = await conn.fetch(
                         select_sql(
                             SUBSCRIPTION_REQUEST_HISTORY_TABLE,
-                            "id, user_uuid, request_ip, user_agent, request_at",
+                            "id, user_uuid, request_ip, user_agent, request_at,"
+                            " srr_response_type, srr_rule_name",
                             "WHERE user_uuid = $1 AND request_at >= NOW() - $2::interval ORDER BY request_at DESC LIMIT $3",
                         ),
                         user_uuid, f"{max_age_days} days", limit,
@@ -725,7 +901,8 @@ class NetworkMixin:
                     rows = await conn.fetch(
                         select_sql(
                             SUBSCRIPTION_REQUEST_HISTORY_TABLE,
-                            "id, user_uuid, request_ip, user_agent, request_at",
+                            "id, user_uuid, request_ip, user_agent, request_at,"
+                            " srr_response_type, srr_rule_name",
                             "WHERE user_uuid = $1 ORDER BY request_at DESC LIMIT $2",
                         ),
                         user_uuid, limit,
@@ -735,16 +912,22 @@ class NetworkMixin:
             logger.debug("Failed to get SRH records for %s: %s", user_uuid, e)
             return []
 
-    async def get_srh_max_id(self) -> int:
-        """Максимальный id в локальном SRH — точка остановки инкрементального sync."""
+    async def get_srh_max_request_at(self) -> Optional[datetime]:
+        """Момент последнего known-запроса — точка отсчёта инкрементального sync.
+
+        По времени, а не по id: панель обнуляет нумерацию при пересоздании
+        своей таблицы, и правило «id больше локального максимума» после
+        такого отката отбрасывает вообще все свежие записи.
+        """
         if not self.is_connected:
-            return 0
+            return None
         try:
             async with self.acquire() as conn:
-                val = await conn.fetchval(select_sql(SUBSCRIPTION_REQUEST_HISTORY_TABLE, "COALESCE(MAX(id), 0)"))
-                return int(val or 0)
+                return await conn.fetchval(
+                    select_sql(SUBSCRIPTION_REQUEST_HISTORY_TABLE, "MAX(request_at)")
+                )
         except Exception:
-            return 0
+            return None
 
     async def cleanup_old_srh(self, keep_days: int = 90) -> int:
         """Удалить SRH записи старше keep_days. Возвращает число удалённых."""
@@ -775,7 +958,8 @@ class NetworkMixin:
         try:
             async with self.acquire() as conn:
                 rows = await conn.fetch(
-                    select_sql(USER_HWID_DEVICES_TABLE, "user_uuid, COUNT(*) as cnt", "GROUP BY user_uuid")
+                    select_sql(USER_HWID_DEVICES_TABLE, "user_uuid, COUNT(*) as cnt",
+                               "WHERE removed_at IS NULL GROUP BY user_uuid")
                 )
                 return {str(row["user_uuid"]): row["cnt"] for row in rows}
 
@@ -805,10 +989,12 @@ class NetworkMixin:
         try:
             async with self.acquire() as conn:
                 async with conn.transaction():
-                    # Получаем текущие HWID
+                    # Получаем текущие HWID (только привязанные: отвязанные
+                    # лежат тут же и перепомечать их незачем)
                     current_hwids = set()
                     rows = await conn.fetch(
-                        select_sql(USER_HWID_DEVICES_TABLE, "hwid", "WHERE user_uuid = $1"),
+                        select_sql(USER_HWID_DEVICES_TABLE, "hwid",
+                                   "WHERE user_uuid = $1 AND removed_at IS NULL"),
                         user_uuid
                     )
                     current_hwids = {row['hwid'] for row in rows}
@@ -820,14 +1006,20 @@ class NetworkMixin:
                         if hwid:
                             new_hwids.add(hwid)
 
-                    # Удаляем устройства, которых больше нет
-                    to_delete = current_hwids - new_hwids
-                    if to_delete:
+                    # Помечаем отвязанными те, которых в панели больше нет.
+                    # Раньше строки удалялись — и синк молча затирал историю,
+                    # на которой стоит детект абуза триалов.
+                    to_remove = current_hwids - new_hwids
+                    if to_remove:
                         await conn.execute(
-                            delete_sql(USER_HWID_DEVICES_TABLE, "user_uuid = $1 AND hwid = ANY($2)"),
-                            user_uuid, list(to_delete)
+                            f"""UPDATE {USER_HWID_DEVICES_TABLE}
+                                    SET removed_at = NOW()
+                                  WHERE user_uuid = $1 AND hwid = ANY($2)
+                                    AND removed_at IS NULL""",
+                            user_uuid, list(to_remove)
                         )
-                        logger.debug("Deleted %d old HWID devices for user %s", len(to_delete), user_uuid)
+                        logger.debug("Marked %d HWID devices removed for user %s",
+                                     len(to_remove), user_uuid)
 
                     # Добавляем/обновляем устройства
                     synced = 0
@@ -863,7 +1055,17 @@ class NetworkMixin:
                                 app_version = COALESCE(EXCLUDED.app_version, {USER_HWID_DEVICES_TABLE}.app_version),
                                 user_agent = COALESCE(EXCLUDED.user_agent, {USER_HWID_DEVICES_TABLE}.user_agent),
                                 updated_at = COALESCE(EXCLUDED.updated_at, NOW()),
-                                synced_at = NOW()
+                                synced_at = NOW(),
+                                -- панель снова отдаёт устройство этому же
+                                -- аккаунту: переустановка, а не новый владелец
+                                removed_at = NULL
+                            WHERE {USER_HWID_DEVICES_TABLE}.removed_at IS NOT NULL
+                               OR {USER_HWID_DEVICES_TABLE}.platform IS DISTINCT FROM COALESCE(EXCLUDED.platform, {USER_HWID_DEVICES_TABLE}.platform)
+                               OR {USER_HWID_DEVICES_TABLE}.os_version IS DISTINCT FROM COALESCE(EXCLUDED.os_version, {USER_HWID_DEVICES_TABLE}.os_version)
+                               OR {USER_HWID_DEVICES_TABLE}.device_model IS DISTINCT FROM COALESCE(EXCLUDED.device_model, {USER_HWID_DEVICES_TABLE}.device_model)
+                               OR {USER_HWID_DEVICES_TABLE}.app_version IS DISTINCT FROM COALESCE(EXCLUDED.app_version, {USER_HWID_DEVICES_TABLE}.app_version)
+                               OR {USER_HWID_DEVICES_TABLE}.user_agent IS DISTINCT FROM COALESCE(EXCLUDED.user_agent, {USER_HWID_DEVICES_TABLE}.user_agent)
+                               OR {USER_HWID_DEVICES_TABLE}.updated_at IS DISTINCT FROM COALESCE(EXCLUDED.updated_at, {USER_HWID_DEVICES_TABLE}.updated_at)
                             """,
                             user_uuid, hwid, platform, os_version, device_model,
                             app_version, user_agent, created_at, updated_at
@@ -889,10 +1091,12 @@ class NetworkMixin:
         try:
             async with self.acquire() as conn:
                 # Общая статистика
+                # Отвязанные не в счёт: это история для детекта, а не парк устройств
                 stats = await conn.fetchrow(
                     select_sql(
                         USER_HWID_DEVICES_TABLE,
                         "COUNT(*) as total_devices, COUNT(DISTINCT user_uuid) as unique_users",
+                        "WHERE removed_at IS NULL",
                     ),
                 )
 
@@ -901,7 +1105,7 @@ class NetworkMixin:
                     select_sql(
                         USER_HWID_DEVICES_TABLE,
                         "COALESCE(platform, 'unknown') as platform, COUNT(*) as count",
-                        "GROUP BY platform ORDER BY count DESC",
+                        "WHERE removed_at IS NULL GROUP BY platform ORDER BY count DESC",
                     ),
                 )
 
@@ -922,20 +1126,7 @@ class NetworkMixin:
         if not self.is_connected:
             return []
 
-        # Load trial detection settings
-        from shared.config_service import config_service
-        trial_tags_raw = config_service.get("violations_trial_tags", "trial")
-        trial_tags = [t.strip().lower() for t in trial_tags_raw.split(",") if t.strip()]
-
-        trial_squads_raw = config_service.get("violations_trial_squad_uuids", "[]")
-        trial_squads: list = []
-        try:
-            import json as _json
-            parsed = _json.loads(trial_squads_raw)
-            if isinstance(parsed, list):
-                trial_squads = [s.strip().lower() for s in parsed if isinstance(s, str) and s.strip()]
-        except (ValueError, TypeError):
-            pass
+        trial_tags, trial_squads = _load_trial_settings()
 
         try:
             async with self.acquire() as conn:
@@ -951,6 +1142,9 @@ class NetworkMixin:
                     )
                     SELECT h.hwid, h.platform, h.device_model, h.app_version,
                            h.created_at as hwid_first_seen,
+                           -- отвязанные тоже здесь: без них связка «старый
+                           -- аккаунт → новый на том же железе» не видна
+                           h.removed_at,
                            u.uuid::text as user_uuid, u.username, u.status,
                            u.created_at as user_created_at,
                            u.expire_at,
@@ -965,8 +1159,6 @@ class NetworkMixin:
                 )
 
                 # Group by hwid
-                from datetime import timezone as _tz
-                now = datetime.now(_tz.utc)
                 groups: Dict[str, Dict[str, Any]] = {}
                 for r in rows:
                     hwid = r["hwid"]
@@ -980,35 +1172,11 @@ class NetworkMixin:
                         }
                     groups[hwid]["user_count"] += 1
 
-                    # Determine is_active from expire_at
                     expire_at = r.get("expire_at")
-                    is_active = False
-                    if expire_at:
-                        if hasattr(expire_at, 'tzinfo') and expire_at.tzinfo is None:
-                            expire_at = expire_at.replace(tzinfo=_tz.utc)
-                        is_active = expire_at > now
-
-                    # Determine is_trial from tag and internal squads
-                    is_trial = False
-                    user_tag = (r.get("tag") or "").strip().lower()
-                    if user_tag and user_tag in trial_tags:
-                        is_trial = True
-
-                    if not is_trial and trial_squads:
-                        raw_data = r.get("raw_data")
-                        if raw_data:
-                            if isinstance(raw_data, str):
-                                try:
-                                    import json as _json2
-                                    raw_data = _json2.loads(raw_data)
-                                except (ValueError, TypeError):
-                                    raw_data = {}
-                            user_squads = raw_data.get("activeInternalSquads") or []
-                            if isinstance(user_squads, list):
-                                for sq in user_squads:
-                                    if isinstance(sq, str) and sq.strip().lower() in trial_squads:
-                                        is_trial = True
-                                        break
+                    if expire_at and hasattr(expire_at, 'tzinfo') and expire_at.tzinfo is None:
+                        expire_at = expire_at.replace(tzinfo=timezone.utc)
+                    is_active = _subscription_is_active(expire_at)
+                    is_trial = _is_trial_user(r.get("tag"), r.get("raw_data"), trial_tags, trial_squads)
 
                     groups[hwid]["users"].append({
                         "uuid": r["user_uuid"],
@@ -1016,6 +1184,7 @@ class NetworkMixin:
                         "status": r["status"],
                         "created_at": r["user_created_at"].isoformat() if r["user_created_at"] else None,
                         "hwid_first_seen": r["hwid_first_seen"].isoformat() if r["hwid_first_seen"] else None,
+                        "removed_at": r["removed_at"].isoformat() if r["removed_at"] else None,
                         "expire_date": expire_at.isoformat() if expire_at else None,
                         "is_active": is_active,
                         "is_trial": is_trial,
@@ -1037,20 +1206,41 @@ class NetworkMixin:
         the requested user) and ``telegram_id`` on every other user, so the
         violation detector can group sibling accounts: Bedolaga multi-tariff
         mode binds several panel UUIDs to one telegram_id.
+
+        Кроме telegram_id отдаётся ``email`` (у регистраций без Telegram он
+        единственное, что связывает подписки одного человека) и признаки
+        ``is_trial`` / ``is_active`` — без них анализатор не отличает абуз
+        параллельных триалов от обычного апгрейда «пробная → платная».
         """
         if not self.is_connected:
             return []
+
+        trial_tags, trial_squads = _load_trial_settings()
 
         try:
             async with self.acquire() as conn:
                 rows = await conn.fetch(
                     f"""
                     SELECT h2.hwid,
+                           -- Отвязанные устройства остаются в выдаче: схема
+                           -- «удалил → новый аккаунт → тот же HWID → триал»
+                           -- иначе не видна, в снимке аккаунт всегда один.
+                           h2.removed_at AS removed_at,
+                           h1.removed_at AS self_removed_at,
                            u.uuid::text  AS user_uuid,
                            u.username,
                            u.status,
                            u.telegram_id,
-                           me.telegram_id AS self_telegram_id
+                           u.email,
+                           u.tag,
+                           u.expire_at,
+                           u.raw_data,
+                           me.telegram_id AS self_telegram_id,
+                           me.email       AS self_email,
+                           me.status      AS self_status,
+                           me.tag         AS self_tag,
+                           me.expire_at   AS self_expire_at,
+                           me.raw_data    AS self_raw_data
                     FROM {USER_HWID_DEVICES_TABLE} h1
                     JOIN {USERS_TABLE} me ON me.uuid = h1.user_uuid
                     JOIN {USER_HWID_DEVICES_TABLE} h2 ON h1.hwid = h2.hwid AND h2.user_uuid != h1.user_uuid
@@ -1071,6 +1261,13 @@ class NetworkMixin:
                         groups[hwid] = {
                             "hwid": hwid,
                             "self_telegram_id": r["self_telegram_id"],
+                            "self_email": r["self_email"],
+                            "self_is_trial": _is_trial_user(
+                                r["self_tag"], r["self_raw_data"], trial_tags, trial_squads,
+                            ),
+                            "self_is_active": _subscription_is_active(
+                                r["self_expire_at"], r["self_status"],
+                            ),
                             "other_users": [],
                         }
                     groups[hwid]["other_users"].append({
@@ -1078,6 +1275,12 @@ class NetworkMixin:
                         "username": r["username"],
                         "status": r["status"],
                         "telegram_id": r["telegram_id"],
+                        "email": r["email"],
+                        "is_trial": _is_trial_user(r["tag"], r["raw_data"], trial_tags, trial_squads),
+                        "is_active": _subscription_is_active(r["expire_at"], r["status"]),
+                        # Устройство у этого аккаунта уже отвязано: связь
+                        # историческая, но для детекта абуза она и важна
+                        "removed_at": r["removed_at"],
                     })
 
                 return list(groups.values())
@@ -1090,20 +1293,116 @@ class NetworkMixin:
 
     async def get_blocked_ips(
         self, limit: int = 50, offset: int = 0, include_expired: bool = False,
+        days: int = 30,
     ) -> List[Dict[str, Any]]:
-        """Get blocked IPs with pagination."""
+        """Записи стоп-листа со счётчиками: кого этот адрес задевает.
+
+        Без счётчиков список — просто столбик адресов: не видно, отрезали вы
+        одного абузера или подсеть, за которой сидит десяток живых абонентов.
+        Считаются только адреса из истории подключений за окно, пробные —
+        отдельно, они и есть повод для большинства блокировок.
+        """
         if not self.is_connected:
             return []
+
+        trial_tags, _ = _load_trial_settings()
+        tags = [t for t in (trial_tags or []) if t] or ['__none__']
+
         try:
             where = "" if include_expired else "WHERE expires_at IS NULL OR expires_at > NOW()"
             async with self.acquire() as conn:
                 rows = await conn.fetch(
-                    select_sql(BLOCKED_IPS_TABLE, "*", f"{where} ORDER BY created_at DESC LIMIT $1 OFFSET $2"),
-                    limit, offset,
+                    f"""
+                    SELECT b.*, s.accounts, s.trial_accounts, s.last_seen
+                      FROM (
+                        SELECT * FROM {BLOCKED_IPS_TABLE}
+                        {where}
+                        ORDER BY created_at DESC
+                        LIMIT $1 OFFSET $2
+                      ) b
+                      LEFT JOIN LATERAL (
+                        SELECT COUNT(DISTINCT c.user_uuid) AS accounts,
+                               COUNT(DISTINCT c.user_uuid)
+                                   FILTER (WHERE u.tag = ANY($3::text[])) AS trial_accounts,
+                               MAX(c.connected_at) AS last_seen
+                          FROM {USER_CONNECTIONS_TABLE} c
+                          JOIN {USERS_TABLE} u ON u.uuid = c.user_uuid
+                         WHERE c.connected_at > NOW() - ($4 || ' days')::interval
+                           AND c.ip_address ~ '^[0-9.]+$'
+                           AND c.ip_address::inet <<= b.ip_cidr
+                      ) s ON TRUE
+                    """,
+                    limit, offset, tags, str(days),
                 )
                 return [dict(r) for r in rows]
         except Exception as e:
             logger.error("Error getting blocked IPs: %s", e)
+            return []
+
+    async def get_blocked_ip_by_id(self, block_id: int) -> Optional[Dict[str, Any]]:
+        """Запись стоп-листа по идентификатору."""
+        if not self.is_connected:
+            return None
+        try:
+            async with self.acquire() as conn:
+                row = await conn.fetchrow(
+                    select_sql(BLOCKED_IPS_TABLE, "*", "WHERE id = $1"), block_id
+                )
+                return dict(row) if row else None
+        except Exception as e:
+            logger.error("Error getting blocked IP %s: %s", block_id, e)
+            return None
+
+    async def get_users_by_blocked_ip(
+        self, ip_cidr: str, days: int = 30, limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Кто заходил с адреса (или из подсети) за окно — для разбора блокировки."""
+        if not self.is_connected:
+            return []
+
+        trial_tags, trial_squads = _load_trial_settings()
+
+        try:
+            async with self.acquire() as conn:
+                rows = await conn.fetch(
+                    f"""
+                    SELECT c.user_uuid::text AS user_uuid,
+                           COUNT(*)            AS conns,
+                           MIN(c.connected_at) AS first_seen,
+                           MAX(c.connected_at) AS last_seen,
+                           MAX(c.ip_address)   AS sample_ip,
+                           u.username, u.status, u.telegram_id, u.email,
+                           u.tag, u.expire_at, u.raw_data
+                      FROM {USER_CONNECTIONS_TABLE} c
+                      JOIN {USERS_TABLE} u ON u.uuid = c.user_uuid
+                     WHERE c.connected_at > NOW() - ($2 || ' days')::interval
+                       AND c.ip_address ~ '^[0-9.]+$'
+                       AND c.ip_address::inet <<= $1::cidr
+                     GROUP BY c.user_uuid, u.username, u.status, u.telegram_id,
+                              u.email, u.tag, u.expire_at, u.raw_data
+                     ORDER BY COUNT(*) DESC
+                     LIMIT $3
+                    """,
+                    ip_cidr, str(days), limit,
+                )
+
+            return [{
+                "user_uuid": r["user_uuid"],
+                "username": r["username"],
+                "status": r["status"],
+                "telegram_id": r["telegram_id"],
+                "email": r["email"],
+                "expire_at": r["expire_at"],
+                "conns": r["conns"],
+                "first_seen": r["first_seen"],
+                "last_seen": r["last_seen"],
+                "sample_ip": r["sample_ip"],
+                "is_trial": _is_trial_user(r["tag"], r["raw_data"], trial_tags, trial_squads),
+                "is_active": _subscription_is_active(r["expire_at"], r["status"]),
+            } for r in rows]
+
+        except Exception as e:
+            logger.error("Error getting users by blocked IP %s: %s", ip_cidr, e)
             return []
 
     async def get_blocked_ips_count(self, include_expired: bool = False) -> int:
@@ -1199,20 +1498,34 @@ class NetworkMixin:
     # ── HWID Blacklist ──────────────────────────────────────────
 
     async def get_hwid_blacklist(self) -> List[Dict[str, Any]]:
-        """Get all blacklisted HWIDs."""
+        """Записи чёрного списка HWID со счётчиками по каждой.
+
+        Счётчики считаются здесь, а не на развороте карточки: без них список
+        молчит о главном — сколько аккаунтов на устройстве и не работает ли
+        там прямо сейчас живая подписка, ради которой запись и заводили.
+        """
         async with self.acquire() as conn:
             rows = await conn.fetch(
-                select_sql(HWID_BLACKLIST_TABLE, "*", "ORDER BY created_at DESC")
+                f"""
+                SELECT b.*,
+                       (SELECT COUNT(DISTINCT h.user_uuid)
+                          FROM {USER_HWID_DEVICES_TABLE} h
+                         WHERE h.hwid = b.hwid) AS users_total,
+                       (SELECT COUNT(DISTINCT h.user_uuid)
+                          FROM {USER_HWID_DEVICES_TABLE} h
+                          JOIN {USERS_TABLE} u ON u.uuid = h.user_uuid
+                         WHERE h.hwid = b.hwid
+                           AND u.status = 'ACTIVE'
+                           AND (u.expire_at IS NULL OR u.expire_at > NOW())) AS users_active,
+                       (SELECT COUNT(DISTINCT h.user_uuid)
+                          FROM {USER_HWID_DEVICES_TABLE} h
+                         WHERE h.hwid = b.hwid
+                           AND h.removed_at IS NOT NULL) AS users_removed
+                  FROM {HWID_BLACKLIST_TABLE} b
+                 ORDER BY b.created_at DESC
+                """
             )
             return [dict(r) for r in rows]
-
-    async def get_blacklisted_hwid(self, hwid: str) -> Optional[Dict[str, Any]]:
-        """Check if a specific HWID is blacklisted. Returns the entry or None."""
-        async with self.acquire() as conn:
-            row = await conn.fetchrow(
-                select_sql(HWID_BLACKLIST_TABLE, "*", "WHERE hwid = $1"), hwid
-            )
-            return dict(row) if row else None
 
     async def check_hwids_against_blacklist(self, hwids: List[str]) -> List[Dict[str, Any]]:
         """Check multiple HWIDs against blacklist. Returns matching entries."""
@@ -1257,13 +1570,128 @@ class NetworkMixin:
             )
             return "DELETE 1" in result
 
+    async def get_shared_ip_accounts(
+        self, min_accounts: int = 2, days: int = 30, limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Адреса, с которых за период заходили несколько разных ПРОБНЫХ подписок.
+
+        Считаются только пробные: за адресом домашнего провайдера живёт целая
+        квартира, а за адресом оператора — целый район, поэтому «сколько всего
+        аккаунтов» само по себе ничего не значит. А вот несколько пробных
+        подписок с одного адреса — это уже вопрос.
+
+        Служебные и операторские диапазоны отсекаются: 127.0.0.1 набирает
+        аккаунтов больше любого живого абузера, а 100.64/10 — общий CGNAT
+        мобильного оператора. Метаданные адреса приезжают вместе с выдачей:
+        без ``is_mobile`` отличить абуз от нормального оператора нельзя.
+        """
+        if not self.is_connected:
+            return []
+
+        trial_tags, trial_squads = _load_trial_settings()
+        tags = [t for t in (trial_tags or []) if t]
+        if not tags:
+            return []
+
+        try:
+            async with self.acquire() as conn:
+                rows = await conn.fetch(
+                    f"""
+                    WITH pairs AS (
+                        SELECT c.ip_address,
+                               c.user_uuid,
+                               COUNT(*)              AS conns,
+                               MIN(c.connected_at)   AS first_seen,
+                               MAX(c.connected_at)   AS last_seen
+                          FROM {USER_CONNECTIONS_TABLE} c
+                          JOIN {USERS_TABLE} tu ON tu.uuid = c.user_uuid
+                         WHERE c.connected_at > NOW() - ($2 || ' days')::interval
+                           -- считаем только пробные: на адресе провайдера живёт
+                           -- целый дом, и сам по себе он ни о чём не говорит
+                           AND tu.tag = ANY($4::text[])
+                           -- служебные и операторские адреса из счёта вон:
+                           -- 127.0.0.1 у нас собирает больше аккаунтов, чем любой
+                           -- реальный абузер, а 100.64/10 — это CGNAT оператора
+                           AND c.ip_address ~ '^[0-9.]+$'
+                           AND NOT (c.ip_address::inet <<= '127.0.0.0/8'
+                                 OR c.ip_address::inet <<= '10.0.0.0/8'
+                                 OR c.ip_address::inet <<= '172.16.0.0/12'
+                                 OR c.ip_address::inet <<= '192.168.0.0/16'
+                                 OR c.ip_address::inet <<= '100.64.0.0/10')
+                         GROUP BY c.ip_address, c.user_uuid
+                    ), shared AS (
+                        SELECT ip_address, COUNT(*) AS accounts
+                          FROM pairs
+                         GROUP BY ip_address
+                        HAVING COUNT(*) >= $1
+                         ORDER BY COUNT(*) DESC
+                         LIMIT $3
+                    )
+                    SELECT s.ip_address::text AS ip,
+                           s.accounts,
+                           p.user_uuid::text  AS user_uuid,
+                           p.conns,
+                           p.first_seen,
+                           p.last_seen,
+                           u.username, u.status, u.telegram_id, u.email,
+                           u.tag, u.expire_at, u.created_at AS user_created_at,
+                           u.raw_data,
+                           m.is_mobile, m.is_proxy, m.is_hosting,
+                           m.asn_org, m.country_code
+                      FROM shared s
+                      JOIN pairs p ON p.ip_address = s.ip_address
+                      JOIN {USERS_TABLE} u ON u.uuid = p.user_uuid
+                      LEFT JOIN {IP_METADATA_TABLE} m ON m.ip_address = s.ip_address
+                     ORDER BY s.accounts DESC, s.ip_address, p.conns DESC
+                    """,
+                    min_accounts, str(days), limit, tags,
+                )
+
+            groups: Dict[str, Dict[str, Any]] = {}
+            for row in rows:
+                ip = row["ip"]
+                if ip not in groups:
+                    groups[ip] = {
+                        "ip": ip,
+                        "accounts": row["accounts"],
+                        "is_mobile": bool(row["is_mobile"]),
+                        "is_proxy": bool(row["is_proxy"]),
+                        "is_hosting": bool(row["is_hosting"]),
+                        "asn_org": row["asn_org"],
+                        "country_code": row["country_code"],
+                        "users": [],
+                    }
+                groups[ip]["users"].append({
+                    "uuid": row["user_uuid"],
+                    "username": row["username"],
+                    "status": row["status"],
+                    "telegram_id": row["telegram_id"],
+                    "email": row["email"],
+                    "expire_at": row["expire_at"],
+                    "created_at": row["user_created_at"],
+                    "conns": row["conns"],
+                    "first_seen": row["first_seen"],
+                    "last_seen": row["last_seen"],
+                    "is_trial": _is_trial_user(row["tag"], row["raw_data"], trial_tags, trial_squads),
+                    "is_active": _subscription_is_active(row["expire_at"], row["status"]),
+                })
+            return list(groups.values())
+
+        except Exception as e:
+            logger.error("Error getting shared IP accounts: %s", e, exc_info=True)
+            return []
+
     async def find_users_by_hwid(self, hwid: str) -> List[Dict[str, Any]]:
         """Find all users that have a specific HWID."""
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT h.user_uuid, u.username, u.status, h.platform, h.device_model,
-                       h.created_at as hwid_first_seen, h.updated_at as hwid_last_seen
+                SELECT h.user_uuid, u.username, u.status, u.expire_at, u.telegram_id,
+                       h.platform, h.device_model,
+                       h.created_at as hwid_first_seen, h.updated_at as hwid_last_seen,
+                       -- в выдаче и те, кто устройство уже отвязал: блеклист
+                       -- ставят на железо, а уход с него — часть схемы обхода
+                       h.removed_at
                 FROM {USER_HWID_DEVICES_TABLE} h
                 LEFT JOIN {USERS_TABLE} u ON u.uuid = h.user_uuid
                 WHERE h.hwid = $1
@@ -1335,14 +1763,21 @@ class NetworkMixin:
                 return False
 
     async def bulk_add_to_user_blacklist(self, entries: list[tuple[int, str, str]]) -> int:
-        """Bulk upsert entries: [(telegram_id, reason, source), ...]. Returns count."""
+        """Bulk upsert entries: [(telegram_id, reason, source), ...]. Returns count.
+
+        Обновление только при реальном изменении: синк внешних списков идёт
+        каждые несколько часов и без условия переписывал каждую строку целиком,
+        давая сотни тысяч пустых апдейтов на таблице в тысячу записей.
+        """
         if not entries:
             return 0
         async with self.acquire() as conn:
-            result = await conn.executemany(
+            await conn.executemany(
                 f"""INSERT INTO {USER_BLACKLIST_TABLE} (telegram_id, reason, source)
                    VALUES ($1, $2, $3)
-                   ON CONFLICT (telegram_id) DO UPDATE SET reason = $2, source = $3""",
+                   ON CONFLICT (telegram_id) DO UPDATE SET reason = $2, source = $3
+                   WHERE {USER_BLACKLIST_TABLE}.reason IS DISTINCT FROM EXCLUDED.reason
+                      OR {USER_BLACKLIST_TABLE}.source IS DISTINCT FROM EXCLUDED.source""",
                 entries,
             )
             return len(entries)
@@ -1418,10 +1853,7 @@ class NetworkMixin:
             rows = await conn.fetch(
                 f"""
                 SELECT
-                    date_trunc('hour', created_at)
-                        + INTERVAL '1 minute' * ($3 * FLOOR(
-                            EXTRACT(MINUTE FROM created_at) / $3
-                          )) AS bucket,
+                    {_bucket_sql('created_at', bucket_minutes)} AS bucket,
                     node_uuid::text,
                     MAX(traffic_bytes) AS traffic_bytes
                 FROM {NODE_TRAFFIC_SNAPSHOTS_TABLE}
@@ -1429,7 +1861,7 @@ class NetworkMixin:
                 GROUP BY bucket, node_uuid
                 ORDER BY bucket
                 """,
-                since, until, bucket_minutes,
+                since, until,
             )
             return [dict(r) for r in rows]
 
@@ -1475,17 +1907,14 @@ class NetworkMixin:
             rows = await conn.fetch(
                 f"""
                 SELECT
-                    date_trunc('hour', ts)
-                        + INTERVAL '1 minute' * ($3 * FLOOR(
-                            EXTRACT(MINUTE FROM ts) / $3
-                          )) AS bucket,
+                    {_bucket_sql('ts', bucket_minutes)} AS bucket,
                     {agg_sql} AS value
                 FROM {ONLINE_USERS_SNAPSHOTS_TABLE}
                 WHERE ts >= $1 AND ts < $2
                 GROUP BY bucket
                 ORDER BY bucket
                 """,
-                since, until, bucket_minutes,
+                since, until,
             )
             return [{"bucket": r["bucket"], "value": int(r["value"] or 0)} for r in rows]
 
@@ -1878,7 +2307,7 @@ class NetworkMixin:
     async def get_user_node_traffic_today(
         self, node_uuid: str | None = None, threshold_bytes: int = 0
     ) -> List[Dict[str, Any]]:
-        """Sum per-user traffic deltas since start of today (UTC).
+        """Sum per-user traffic deltas since start of today (panel clock).
 
         Args:
             node_uuid: optional filter by specific node.
@@ -1888,6 +2317,7 @@ class NetworkMixin:
         """
         if not self.is_connected:
             return []
+        tz = timefmt.sql_zone()  # сутки — по часам панели
         async with self.acquire() as conn:
             if node_uuid:
                 rows = await conn.fetch(
@@ -1898,7 +2328,7 @@ class NetworkMixin:
                     FROM {USER_NODE_TRAFFIC_HISTORY_TABLE} h
                     JOIN {USERS_TABLE} u ON u.uuid = h.user_uuid
                     JOIN {NODES_TABLE} n ON n.uuid = h.node_uuid
-                    WHERE h.recorded_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC')
+                    WHERE h.recorded_at >= (date_trunc('day', NOW() AT TIME ZONE {tz}) AT TIME ZONE {tz})
                       AND h.node_uuid = $1::uuid
                       AND u.status NOT IN ('EXPIRED', 'DISABLED', 'LIMITED')
                     GROUP BY h.user_uuid, u.username, n.name
@@ -1916,7 +2346,7 @@ class NetworkMixin:
                     FROM {USER_NODE_TRAFFIC_HISTORY_TABLE} h
                     JOIN {USERS_TABLE} u ON u.uuid = h.user_uuid
                     JOIN {NODES_TABLE} n ON n.uuid = h.node_uuid
-                    WHERE h.recorded_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC')
+                    WHERE h.recorded_at >= (date_trunc('day', NOW() AT TIME ZONE {tz}) AT TIME ZONE {tz})
                       AND u.status NOT IN ('EXPIRED', 'DISABLED', 'LIMITED')
                     GROUP BY h.user_uuid, u.username, h.node_uuid, n.name
                     HAVING SUM(h.delta_bytes) >= $1
@@ -1925,6 +2355,68 @@ class NetworkMixin:
                     threshold_bytes,
                 )
             return [dict(r) for r in rows]
+
+    async def get_user_traffic_hourly(
+        self, user_uuid: str, since: datetime, until: datetime | None = None,
+    ) -> List[Dict[str, Any]]:
+        """Почасовые дельты трафика юзера с разбивкой по нодам.
+
+        Строка на пару «час × нода». Часы без трафика сюда не попадают —
+        дельта пишется, только когда счётчик вырос, — поэтому сетку часов
+        добивает вызывающий, иначе ось графика будет рваной.
+
+        Глубже ретеншна user_node_traffic_history (48 ч) данных нет: панель
+        по юзеру хранит только суточные суммы, внутри дня история есть
+        только у нас.
+
+        Час режем явным ``AT TIME ZONE 'UTC'``: над timestamptz date_trunc
+        считает по TimeZone сессии, а пул её не пинит — на сервере с чужим
+        поясом бакеты уехали бы на смещение.
+        """
+        if not self.is_connected:
+            return []
+        until = until or datetime.now(timezone.utc)
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT
+                    date_trunc('hour', h.recorded_at AT TIME ZONE 'UTC') AS bucket,
+                    h.node_uuid::text AS node_uuid,
+                    n.name AS node_name,
+                    SUM(h.delta_bytes) AS bytes
+                FROM {USER_NODE_TRAFFIC_HISTORY_TABLE} h
+                LEFT JOIN {NODES_TABLE} n ON n.uuid = h.node_uuid
+                WHERE h.user_uuid = $1::uuid
+                  AND h.recorded_at >= $2
+                  AND h.recorded_at < $3
+                GROUP BY bucket, h.node_uuid, n.name
+                ORDER BY bucket
+                """,
+                user_uuid, since, until,
+            )
+            return [dict(r) for r in rows]
+
+    async def cleanup_stale_user_node_traffic(self, keep_days: int = 7) -> int:
+        """Убрать из снимка пары «юзер×нода», которые давно не обновлялись.
+
+        Удалённых юзеров и снятые ноды забирает каскад по внешним ключам,
+        а вот пара живого юзера с нодой, через которую он больше не ходит,
+        остаётся навсегда — и на большом флоте снимок пухнет без предела.
+
+        Учёт от этого не страдает: панель отдаёт трафик ЗА СУТКИ, а не
+        накопительный, поэтому вернувшийся юзер без старой строки попадёт
+        в ту же ветку, что и при суточном обнулении счётчика, — дельтой
+        станет весь его сегодняшний трафик. Задвоения не будет.
+        """
+        if not self.is_connected:
+            return 0
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM user_node_traffic "
+                "WHERE synced_at IS NOT NULL AND synced_at < NOW() - INTERVAL '1 day' * $1",
+                keep_days,
+            )
+            return int(result.split()[-1]) if result else 0
 
     async def cleanup_old_user_node_traffic_history(self, keep_hours: int = 48) -> int:
         """Delete user-node traffic history older than keep_hours."""

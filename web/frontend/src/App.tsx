@@ -25,9 +25,7 @@ import OAuthCallback from './pages/OAuthCallback'
 // Lazy-loaded pages
 const Users = lazy(() => import('./pages/Users'))
 const UserDetail = lazy(() => import('./pages/UserDetail'))
-const Nodes = lazy(() => import('./pages/Nodes'))
-const Fleet = lazy(() => import('./pages/Fleet'))
-const Hosts = lazy(() => import('./pages/Hosts'))
+const Servers = lazy(() => import('./pages/Servers'))
 const Violations = lazy(() => import('./pages/Violations'))
 const Blocking = lazy(() => import('./pages/Blocking'))
 const Settings = lazy(() => import('./pages/Settings'))
@@ -43,10 +41,10 @@ const Finance = lazy(() => import('./pages/Finance'))
 const Dns = lazy(() => import('./pages/Dns'))
 const BsCheck = lazy(() => import('./pages/BsCheck'))
 const Backup = lazy(() => import('./pages/Backup'))
+const Support = lazy(() => import('./pages/Support'))
 const ApiKeys = lazy(() => import('./pages/ApiKeys'))
 const Reports = lazy(() => import('./pages/Reports'))
 const Resources = lazy(() => import('./pages/Resources'))
-const Squads = lazy(() => import('./pages/Squads'))
 const BedolagaDashboard = lazy(() => import('./pages/bedolaga/BedolagaDashboard'))
 const BedolagaCustomers = lazy(() => import('./pages/bedolaga/BedolagaCustomers'))
 const BedolagaCustomerDetail = lazy(() => import('./pages/bedolaga/BedolagaCustomerDetail'))
@@ -56,8 +54,13 @@ const BedolagaReferrals = lazy(() => import('./pages/bedolaga/BedolagaReferrals'
 const NotFound = lazy(() => import('./pages/NotFound'))
 
 // Plugin UI route registry — see web/frontend/src/plugins/registry.tsx
+import { ToServers } from './components/ToServers'
+import { ToResources } from './components/ToResources'
 import { PLUGIN_ROUTES } from './plugins/registry'
 import { useActivePlugins } from './lib/plugins'
+
+// Generic host for plugins that ship outside this repo — see ExternalPluginPage
+const ExternalPluginPage = lazy(() => import('./plugins/ExternalPluginPage'))
 
 /**
  * Inner shell that renders all protected routes, including any contributed
@@ -82,9 +85,11 @@ function ProtectedShell() {
             <Route path="/" element={<Dashboard />} />
             <Route path="/users" element={<Users />} />
             <Route path="/users/:uuid" element={<UserDetail />} />
-            <Route path="/nodes" element={<Nodes />} />
-            <Route path="/fleet" element={<Fleet />} />
-            <Route path="/hosts" element={<Hosts />} />
+            <Route path="/servers" element={<Servers />} />
+            {/* Старые адреса: закладки, уведомления, ссылки из других разделов */}
+            <Route path="/nodes" element={<ToServers tab="nodes" />} />
+            <Route path="/fleet" element={<ToServers />} />
+            <Route path="/hosts" element={<ToResources tab="hosts" />} />
             <Route path="/violations" element={<Violations />} />
             <Route path="/blocking" element={<Blocking />} />
             <Route path="/automations" element={<Automations />} />
@@ -99,11 +104,14 @@ function ProtectedShell() {
             <Route path="/dns" element={<Dns />} />
             <Route path="/bscheck" element={<BsCheck />} />
             <Route path="/billing" element={<Navigate to="/finance" replace />} />
+            {/* Сюда вели уведомления о новых письмах, пока ссылка была неверной */}
+            <Route path="/admin/mail-server" element={<Navigate to="/mailserver" replace />} />
             <Route path="/backups" element={<Backup />} />
+            <Route path="/support" element={<Support />} />
             <Route path="/api-keys" element={<ApiKeys />} />
             <Route path="/reports" element={<Reports />} />
             <Route path="/resources" element={<Resources />} />
-            <Route path="/squads" element={<Squads />} />
+            <Route path="/squads" element={<ToResources tab="squads" />} />
             <Route path="/bedolaga" element={<BedolagaDashboard />} />
             <Route path="/bedolaga/customers" element={<BedolagaCustomers />} />
             <Route path="/bedolaga/customers/:id" element={<BedolagaCustomerDetail />} />
@@ -114,6 +122,10 @@ function ProtectedShell() {
             {pluginRouteEntries.map(({ key, path, Component }) => (
               <Route key={key} path={path} element={<Component />} />
             ))}
+            {/* Plugins that ship outside this repo declare their UI in the
+                backend manifest and are mounted here. Built-in routes above
+                win: this one only catches ids without a registry entry. */}
+            <Route path="/plugins/:pluginId" element={<ExternalPluginPage />} />
             <Route path="*" element={<NotFound />} />
           </Routes>
         </Suspense>

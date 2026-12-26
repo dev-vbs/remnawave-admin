@@ -6,6 +6,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from shared import timefmt
 from shared.logger import logger
 from shared.db._base import _db_row_to_api_format
 from shared.db_schema import (
@@ -15,6 +16,23 @@ from shared.db_schema import (
     USERS_TABLE,
 )
 from shared.db_query import select_sql, insert_sql, update_sql, delete_sql
+
+# Сетевые метрики хоста (агент 1.3.0+): колонка БД → поле в отчёте агента.
+# Агенты старых версий их не шлют, поэтому колонки обновляются только когда
+# метрики реально пришли — иначе бы затирали последнее известное значение.
+_NETWORK_METRIC_COLUMNS: dict[str, str] = {
+    "net_rx_bps": "rx_bps",
+    "net_tx_bps": "tx_bps",
+    "net_rx_pps": "rx_pps",
+    "net_tx_pps": "tx_pps",
+    "net_rx_drop_ps": "rx_drop_ps",
+    "net_tx_drop_ps": "tx_drop_ps",
+    "conntrack_count": "conntrack_count",
+    "conntrack_max": "conntrack_max",
+    "tcp_established": "tcp_established",
+    "tcp_syncookies_ps": "tcp_syncookies_ps",
+    "tcp_listen_drop_ps": "tcp_listen_drop_ps",
+}
 
 
 class NodesMixin:
@@ -90,7 +108,8 @@ class NodesMixin:
                         uuid,
                         (agent_token IS NOT NULL AND agent_token <> '') AS has_agent_token,
                         COALESCE(agent_v2_connected, false) AS agent_v2_connected,
-                        agent_v2_last_ping
+                        agent_v2_last_ping,
+                        agent_version
                     """)
             )
 
@@ -98,10 +117,17 @@ class NodesMixin:
         for row in rows:
             uid = str(row["uuid"]).lower()
             last_ping = row["agent_v2_last_ping"]
+            # naive datetime = UTC: без tz-суффикса JS распарсит как локальное
+            # время и относительное «N назад» на фронте соврёт на часовой пояс
+            if last_ping is not None and last_ping.tzinfo is None:
+                ping_iso = last_ping.isoformat() + "Z"
+            else:
+                ping_iso = last_ping.isoformat() if last_ping else None
             result[uid] = {
                 "has_agent_token": bool(row["has_agent_token"]),
                 "agent_v2_connected": bool(row["agent_v2_connected"]),
-                "agent_v2_last_ping": last_ping.isoformat() if last_ping else None,
+                "agent_v2_last_ping": ping_iso,
+                "agent_version": row["agent_version"],
             }
         return result
     
@@ -120,7 +146,7 @@ class NodesMixin:
                         COUNT(*) FILTER (WHERE NOT is_disabled) as enabled,
                         COUNT(*) FILTER (WHERE is_disabled) as disabled,
                         COUNT(*) FILTER (WHERE is_connected AND NOT is_disabled) as connected
-                    """)
+                    """, "WHERE NOT is_external")
             )
             return dict(row) if row else {"total": 0, "enabled": 0, "disabled": 0, "connected": 0}
     
@@ -188,6 +214,14 @@ class NodesMixin:
                         users_online = EXCLUDED.users_online,
                         updated_at = NOW(),
                         raw_data = EXCLUDED.raw_data
+                    WHERE nodes.is_connected IS DISTINCT FROM EXCLUDED.is_connected
+                       OR nodes.users_online IS DISTINCT FROM EXCLUDED.users_online
+                       OR nodes.traffic_used_bytes IS DISTINCT FROM EXCLUDED.traffic_used_bytes
+                       OR nodes.traffic_limit_bytes IS DISTINCT FROM EXCLUDED.traffic_limit_bytes
+                       OR nodes.is_disabled IS DISTINCT FROM EXCLUDED.is_disabled
+                       OR nodes.name IS DISTINCT FROM EXCLUDED.name
+                       OR nodes.address IS DISTINCT FROM EXCLUDED.address
+                       OR nodes.port IS DISTINCT FROM EXCLUDED.port
                     """,
                 ),
                 uuid,
@@ -220,16 +254,79 @@ class NodesMixin:
         return count
     
     async def delete_node(self, uuid: str) -> bool:
-        """Delete node by UUID."""
+        """Delete node by UUID. Своих серверов (is_external) не касается —
+        их удаляют только руками через delete_external_node, а синк и
+        вебхуки панели про них знать не должны."""
         if not self.is_connected:
             return False
-        
+
         async with self.acquire() as conn:
             result = await conn.execute(
-                delete_sql(NODES_TABLE, "uuid = $1"),
+                delete_sql(NODES_TABLE, "uuid = $1 AND NOT is_external"),
                 uuid
             )
             return result == "DELETE 1"
+
+    # ── Свои серверы (не ноды панели) ────────────────────────────
+
+    async def create_external_node(self, uuid: str, name: str, address: str,
+                                   description: Optional[str] = None) -> bool:
+        """Сервер без панели: та же строка nodes, но is_external = true.
+
+        raw_data пишем один раз — синк его не обновляет, поэтому связь
+        и метрики читаются из столбцов (см. _db_row_to_api_format).
+        """
+        if not self.is_connected:
+            return False
+
+        raw = {
+            "uuid": uuid, "name": name, "address": address, "port": None,
+            "isDisabled": False, "isConnected": False, "isExternal": True,
+            "description": description or "",
+        }
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                insert_sql(
+                    NODES_TABLE,
+                    ["uuid", "name", "address", "is_disabled", "is_connected",
+                     "is_external", "updated_at", "raw_data"],
+                    values="$1, $2, $3, false, false, true, NOW(), $4",
+                    suffix="ON CONFLICT (uuid) DO NOTHING",
+                ),
+                uuid, name, address, json.dumps(raw),
+            )
+            return result == "INSERT 0 1"
+
+    async def delete_external_node(self, uuid: str) -> bool:
+        """Убрать свой сервер из мониторинга. Ноды панели этим не удалить."""
+        if not self.is_connected:
+            return False
+
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                delete_sql(NODES_TABLE, "uuid = $1 AND is_external"),
+                uuid,
+            )
+            return result == "DELETE 1"
+
+    async def mark_stale_external_nodes_offline(self, stale_minutes: int = 5) -> int:
+        """Свой сервер на связи, пока агент шлёт метрики; замолчал — офлайн."""
+        if not self.is_connected:
+            return 0
+
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                update_sql(
+                    NODES_TABLE, "is_connected = false",
+                    "is_external AND is_connected AND (metrics_updated_at IS NULL "
+                    "OR metrics_updated_at < NOW() - make_interval(mins => $1))",
+                ),
+                stale_minutes,
+            )
+        try:
+            return int(str(result).split()[-1])
+        except (ValueError, IndexError):
+            return 0
     
     async def update_node_metrics(
         self,
@@ -245,43 +342,74 @@ class NodesMixin:
         disk_read_speed_bps: int | None = None,
         disk_write_speed_bps: int | None = None,
         uptime_seconds: int | None = None,
+        network: dict[str, Any] | None = None,
     ) -> bool:
         """Update system metrics for a node (from Node Agent)."""
         if not self.is_connected:
             return False
 
+        assignments = [
+            "cpu_usage = $2",
+            "cpu_cores = $3",
+            "memory_usage = $4",
+            "memory_total_bytes = $5",
+            "memory_used_bytes = $6",
+            "disk_usage = $7",
+            "disk_total_bytes = $8",
+            "disk_used_bytes = $9",
+            "disk_read_speed_bps = $10",
+            "disk_write_speed_bps = $11",
+            "uptime_seconds = $12",
+        ]
+        params: list[Any] = [
+            node_uuid,
+            cpu_usage,
+            cpu_cores,
+            memory_usage,
+            memory_total_bytes,
+            memory_used_bytes,
+            disk_usage,
+            disk_total_bytes,
+            disk_used_bytes,
+            disk_read_speed_bps,
+            disk_write_speed_bps,
+            uptime_seconds,
+        ]
+
+        if network is not None:
+            for column, field in _NETWORK_METRIC_COLUMNS.items():
+                params.append(network.get(field))
+                assignments.append(f"{column} = ${len(params)}")
+
+        assignments.append("metrics_updated_at = NOW()")
+        # У ноды панели связь ведёт панель; у своего сервера панели нет —
+        # батч с метриками и есть признак жизни (гасит фоновая проверка).
+        assignments.append("is_connected = CASE WHEN is_external THEN true ELSE is_connected END")
+
+        async with self.acquire() as conn:
+            result = await conn.execute(
+                update_sql(NODES_TABLE, ", ".join(assignments), "uuid = $1"),
+                *params,
+            )
+            return result == "UPDATE 1"
+
+    async def update_node_agent_version(self, node_uuid: str, version: str) -> bool:
+        """Записать версию node-agent (репортится в каждом батче).
+
+        UPDATE срабатывает только при отличии — коллектор зовёт это на каждый
+        батч, и без гарда мы бы дёргали строку ноды раз в несколько секунд.
+        """
+        if not self.is_connected:
+            return False
         async with self.acquire() as conn:
             result = await conn.execute(
                 update_sql(
                     NODES_TABLE,
-                    """
-                        cpu_usage = $2,
-                        cpu_cores = $3,
-                        memory_usage = $4,
-                        memory_total_bytes = $5,
-                        memory_used_bytes = $6,
-                        disk_usage = $7,
-                        disk_total_bytes = $8,
-                        disk_used_bytes = $9,
-                        disk_read_speed_bps = $10,
-                        disk_write_speed_bps = $11,
-                        uptime_seconds = $12,
-                        metrics_updated_at = NOW()
-                    """,
-                    "uuid = $1",
+                    "agent_version = $2",
+                    "uuid = $1 AND agent_version IS DISTINCT FROM $2",
                 ),
                 node_uuid,
-                cpu_usage,
-                cpu_cores,
-                memory_usage,
-                memory_total_bytes,
-                memory_used_bytes,
-                disk_usage,
-                disk_total_bytes,
-                disk_used_bytes,
-                disk_read_speed_bps,
-                disk_write_speed_bps,
-                uptime_seconds,
+                version,
             )
             return result == "UPDATE 1"
 
@@ -301,26 +429,35 @@ class NodesMixin:
         disk_read_speed_bps: int | None = None,
         disk_write_speed_bps: int | None = None,
         uptime_seconds: int | None = None,
+        network: dict[str, Any] | None = None,
     ) -> bool:
         """Insert a snapshot of node metrics for historical tracking."""
         if not self.is_connected:
             return False
+
+        columns = [
+            "node_uuid", "cpu_usage", "cpu_cores", "memory_usage",
+            "memory_total_bytes", "memory_used_bytes",
+            "disk_usage", "disk_total_bytes", "disk_used_bytes",
+            "disk_read_speed_bps", "disk_write_speed_bps", "uptime_seconds",
+        ]
+        values: list[Any] = [
+            node_uuid, cpu_usage, cpu_cores, memory_usage,
+            memory_total_bytes, memory_used_bytes,
+            disk_usage, disk_total_bytes, disk_used_bytes,
+            disk_read_speed_bps, disk_write_speed_bps, uptime_seconds,
+        ]
+
+        if network is not None:
+            for column, field in _NETWORK_METRIC_COLUMNS.items():
+                columns.append(column)
+                values.append(network.get(field))
+
         try:
             async with self.acquire() as conn:
                 await conn.execute(
-                    insert_sql(
-                        NODE_METRICS_SNAPSHOTS_TABLE,
-                        [
-                            "node_uuid", "cpu_usage", "cpu_cores", "memory_usage",
-                            "memory_total_bytes", "memory_used_bytes",
-                            "disk_usage", "disk_total_bytes", "disk_used_bytes",
-                            "disk_read_speed_bps", "disk_write_speed_bps", "uptime_seconds",
-                        ],
-                    ),
-                    node_uuid, cpu_usage, cpu_cores, memory_usage,
-                    memory_total_bytes, memory_used_bytes,
-                    disk_usage, disk_total_bytes, disk_used_bytes,
-                    disk_read_speed_bps, disk_write_speed_bps, uptime_seconds,
+                    insert_sql(NODE_METRICS_SNAPSHOTS_TABLE, columns),
+                    *values,
                 )
                 return True
         except Exception as e:
@@ -373,22 +510,29 @@ class NodesMixin:
         self,
         period: str = "24h",
         node_uuid: str | None = None,
+        node_uuids: list | None = None,
     ) -> list:
         """Get time-bucketed average metrics for charting.
 
-        24h -> hourly, 7d -> 6h, 30d -> daily.
+        24h -> hourly, 7d -> 6h, 30d/all -> daily (сутки — по часам панели).
+        ``node_uuids`` — видимые админу ноды; None — без ограничения.
         """
         if not self.is_connected:
             return []
 
         delta_map = {"24h": 1, "7d": 7, "30d": 30, "all": 3650}
-        trunc_map = {"24h": "hour", "7d": "hour", "30d": "day", "all": "day"}
-        # For 7d we truncate to hour then floor to 6h in Python for simplicity
         days = delta_map.get(period, 1)
-        trunc = trunc_map.get(period, "hour")
+        if period == "7d":
+            bucket = ("date_trunc('hour', s.created_at) - "
+                      "INTERVAL '1 hour' * (EXTRACT(HOUR FROM s.created_at AT TIME ZONE 'UTC')::int % 6)")
+        elif period in ("30d", "all"):
+            z = timefmt.sql_zone()
+            bucket = f"(date_trunc('day', s.created_at AT TIME ZONE {z}) AT TIME ZONE {z})"
+        else:
+            bucket = "date_trunc('hour', s.created_at)"
 
         columns = f"""
-            date_trunc('{trunc}', s.created_at) as bucket,
+            {bucket} as bucket,
             s.node_uuid,
             n.name as node_name,
             ROUND(AVG(s.cpu_usage)::numeric, 1) as avg_cpu,
@@ -398,23 +542,19 @@ class NodesMixin:
         suffix = "s JOIN nodes n ON n.uuid = s.node_uuid WHERE s.created_at >= NOW() - make_interval(days => $1)"
         params: list = [days]
         if node_uuid:
-            suffix += " AND s.node_uuid = $2::uuid"
             params.append(node_uuid)
-        suffix += f" GROUP BY bucket, s.node_uuid, n.name ORDER BY bucket"
+            suffix += f" AND s.node_uuid = ${len(params)}::uuid"
+        if node_uuids is not None:
+            params.append([str(u) for u in node_uuids])
+            suffix += f" AND s.node_uuid = ANY(${len(params)}::uuid[])"
+        suffix += " GROUP BY bucket, s.node_uuid, n.name ORDER BY bucket"
 
         query = select_sql(NODE_METRICS_SNAPSHOTS_TABLE, columns, suffix)
 
         try:
             async with self.acquire() as conn:
                 rows = await conn.fetch(query, *params)
-                result = [dict(r) for r in rows]
-                # For 7d period, floor hourly buckets to 6h
-                if period == "7d":
-                    for row in result:
-                        b = row["bucket"]
-                        if b:
-                            row["bucket"] = b.replace(hour=(b.hour // 6) * 6, minute=0, second=0, microsecond=0)
-                return result
+                return [dict(r) for r in rows]
         except Exception as e:
             logger.error("get_node_metrics_timeseries failed: %s", e)
             return []
@@ -478,7 +618,13 @@ class NodesMixin:
     async def batch_upsert_user_node_traffic(
         self, records: List[tuple]
     ) -> int:
-        """Batch upsert traffic records via UNNEST. Each record: (user_uuid, node_uuid, traffic_bytes)."""
+        """Batch upsert traffic records via UNNEST. Each record: (user_uuid, node_uuid, traffic_bytes).
+
+        Строка переписывается, только если байты изменились. synced_at при этом
+        всё же продлевается раз в сутки: по нему cleanup_stale_user_node_traffic
+        отличает живую пару «юзер×нода» от той, которую панель больше не отдаёт,
+        и без продления пара с ровным трафиком через неделю ушла бы как мёртвая.
+        """
         if not self.is_connected or not records:
             return 0
         user_uuids = [r[0] for r in records]
@@ -493,6 +639,8 @@ class NodesMixin:
                     FROM UNNEST($1::text[], $2::text[], $3::bigint[]) AS r(u, n, t)
                     ON CONFLICT (user_uuid, node_uuid)
                     DO UPDATE SET traffic_bytes = EXCLUDED.traffic_bytes, synced_at = NOW()
+                    WHERE {USER_NODE_TRAFFIC_TABLE}.traffic_bytes IS DISTINCT FROM EXCLUDED.traffic_bytes
+                       OR {USER_NODE_TRAFFIC_TABLE}.synced_at < NOW() - INTERVAL '1 day'
                     """,
                     user_uuids, node_uuids, traffic_bytes,
                 )
@@ -609,6 +757,17 @@ class NodesMixin:
             )
             return {r["uuid"]: int(r["used"]) for r in rows}
 
+    async def get_used_traffic_map_by_id(self, panel_ids: List[int]) -> Dict[int, int]:
+        """Get current used_traffic_bytes for a list of panel numeric user ids (Remnawave v3)."""
+        if not self.is_connected or not panel_ids:
+            return {}
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                select_sql(USERS_TABLE, "id, COALESCE(used_traffic_bytes, 0) as used", "WHERE id = ANY($1::bigint[])"),
+                panel_ids,
+            )
+            return {int(r["id"]): int(r["used"]) for r in rows}
+
     async def reset_raw_traffic(self, user_uuids: List[str]) -> None:
         """Reset raw_used_traffic_bytes to 0 for specified users (traffic reset detected)."""
         if not self.is_connected or not user_uuids:
@@ -619,10 +778,48 @@ class NodesMixin:
                 user_uuids,
             )
 
+    async def reset_raw_traffic_by_id(self, panel_ids: List[int]) -> None:
+        """Reset raw_used_traffic_bytes to 0 for specified panel numeric user ids (Remnawave v3)."""
+        if not self.is_connected or not panel_ids:
+            return
+        async with self.acquire() as conn:
+            await conn.execute(
+                update_sql(USERS_TABLE, "raw_used_traffic_bytes = 0", "id = ANY($1::bigint[])"),
+                panel_ids,
+            )
+
+    async def get_user_node_traffic_snapshot_for_node(self, node_uuid: str) -> Dict[str, int]:
+        """Снимок трафика ОДНОЙ ноды: ``{user_uuid: traffic_bytes}``.
+
+        Синку дельт больше и не нужно: он идёт по нодам и для каждой
+        смотрит только её колонку. Таблица же растёт как «юзеры × ноды,
+        через которые они ходили» — на несколько сотен нод это миллионы
+        строк, и поднимать их целиком каждый цикл (см.
+        get_user_node_traffic_snapshot) значит держать в памяти сотни
+        мегабайт ради среза в тысячу записей. Выборка идёт по
+        idx_user_node_traffic_node.
+        """
+        if not self.is_connected:
+            return {}
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                select_sql(
+                    USER_NODE_TRAFFIC_TABLE,
+                    "user_uuid::text, traffic_bytes",
+                    "WHERE node_uuid = $1",
+                ),
+                node_uuid,
+            )
+        return {r["user_uuid"]: int(r["traffic_bytes"]) for r in rows}
+
     async def get_user_node_traffic_snapshot(self) -> Dict[str, Dict[str, int]]:
         """Get current snapshot of user_node_traffic.
 
         Returns dict: {user_uuid: {node_uuid: traffic_bytes}}.
+
+        ⚠️ Поднимает таблицу целиком. Для синка дельт есть
+        get_user_node_traffic_snapshot_for_node — на многонодовых
+        установках разница в памяти на два порядка.
         """
         if not self.is_connected:
             return {}

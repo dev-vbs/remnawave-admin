@@ -7,6 +7,7 @@ import {
   CheckCircle,
   XCircle,
   AlertTriangle,
+  Clock,
   Download,
   Filter,
 } from '@/components/brand/icons'
@@ -22,7 +23,26 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { automationsApi } from '../../api/automations'
+import type { AutomationLogEntry } from '../../api/automations'
 import { resultBadgeClass, resultLabel, formatDateTime, actionTypeLabel } from './helpers'
+
+type ChainStepResult = { action?: string; result?: string; details?: { run_at?: string; reason?: string } }
+type AccompliceResult = { user_uuid: string; result: string; reason?: string }
+// Мера не нужна: клиент уже платит (галочки «кроме платящих» у шагов)
+const PAYMENT_REASONS = ['payment_received', 'active_paid_subscription']
+// Причины, по которым отложенный шаг не встал в очередь
+const NOT_QUEUED = ['already_scheduled', 'warning_not_delivered', ...PAYMENT_REASONS]
+
+/** Почему шаг не выполнился — для отложенных шагов и предупреждений своими словами. */
+function skipReason(entry: AutomationLogEntry, t: (key: string, opts?: Record<string, unknown>) => string): string | null {
+  const reason = entry.details?.reason
+  if (entry.result !== 'skipped' || typeof reason !== 'string') return null
+  if (entry.details?.delayed || PAYMENT_REASONS.includes(reason)) {
+    return t(`automations.delayed.reasons.${reason}`, { defaultValue: reason })
+  }
+  if (entry.action_taken === 'warn_user') return t(`violations.warnReasons.${reason}`, { defaultValue: reason })
+  return reason
+}
 import { exportCSV, exportJSON } from '../../lib/export'
 
 const RESULT_ICON: Record<string, React.ElementType> = {
@@ -44,6 +64,12 @@ export function LogsTimeline() {
   const [resultFilter, setResultFilter] = useState<string>('')
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
+
+  const { data: rulesData } = useQuery({
+    queryKey: ['automation-rule-names'],
+    queryFn: () => automationsApi.list({ per_page: 100 }),
+    staleTime: 60_000,
+  })
 
   const { data, isLoading } = useQuery({
     queryKey: ['automation-logs', page, ruleIdFilter, resultFilter, dateFrom, dateTo],
@@ -80,26 +106,34 @@ export function LogsTimeline() {
 
   return (
     <div className="space-y-4">
-      {/* Filters */}
-      <div className="flex flex-wrap items-center gap-3">
-        <div className="flex items-center gap-2">
+      {/* Filters: на телефоне — сетка на всю ширину */}
+      <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-3">
+        <div className="hidden sm:flex items-center gap-2">
           <Filter className="w-4 h-4 text-dark-400" />
           <span className="text-sm text-dark-400">{t('automations.logsTab.filters')}</span>
         </div>
 
-        <Input
-          placeholder={t('automations.logsTab.ruleId')}
-          value={ruleIdFilter}
-          onChange={(e) => { setRuleIdFilter(e.target.value); setPage(1) }}
-          className="w-28 h-8 text-xs bg-[var(--glass-bg)] border-[var(--glass-border)]"
-          type="number"
-        />
+        {/* Правило — по названию, а не по номеру */}
+        <Select
+          value={ruleIdFilter || 'all'}
+          onValueChange={(v) => { setRuleIdFilter(v === 'all' ? '' : v); setPage(1) }}
+        >
+          <SelectTrigger className="col-span-2 w-full sm:w-56 h-8 text-xs bg-[var(--glass-bg)] border-[var(--glass-border)]">
+            <SelectValue placeholder={t('automations.logsTab.allRules')} />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">{t('automations.logsTab.allRules')}</SelectItem>
+            {(rulesData?.items ?? []).map((r) => (
+              <SelectItem key={r.id} value={String(r.id)}>{r.name}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
 
         <Select
           value={resultFilter}
           onValueChange={(v) => { setResultFilter(v === 'all' ? '' : v); setPage(1) }}
         >
-          <SelectTrigger className="w-32 h-8 text-xs bg-[var(--glass-bg)] border-[var(--glass-border)]">
+          <SelectTrigger className="col-span-2 w-full sm:w-32 h-8 text-xs bg-[var(--glass-bg)] border-[var(--glass-border)]">
             <SelectValue placeholder={t('automations.logsTab.resultPlaceholder')} />
           </SelectTrigger>
           <SelectContent>
@@ -114,18 +148,20 @@ export function LogsTimeline() {
           type="date"
           value={dateFrom}
           onChange={(e) => { setDateFrom(e.target.value); setPage(1) }}
-          className="w-36 h-8 text-xs bg-[var(--glass-bg)] border-[var(--glass-border)]"
+          aria-label={t('automations.logsTab.from')}
+          className="w-full sm:w-36 h-8 text-xs bg-[var(--glass-bg)] border-[var(--glass-border)]"
           placeholder={t('automations.logsTab.from')}
         />
         <Input
           type="date"
           value={dateTo}
           onChange={(e) => { setDateTo(e.target.value); setPage(1) }}
-          className="w-36 h-8 text-xs bg-[var(--glass-bg)] border-[var(--glass-border)]"
+          aria-label={t('automations.logsTab.to')}
+          className="w-full sm:w-36 h-8 text-xs bg-[var(--glass-bg)] border-[var(--glass-border)]"
           placeholder={t('automations.logsTab.to')}
         />
 
-        <div className="ml-auto flex gap-2">
+        <div className="col-span-2 flex justify-end gap-2 sm:ml-auto">
           <Button variant="outline" size="sm" onClick={handleExportCsv} disabled={!data?.items?.length}>
             <Download className="w-3.5 h-3.5 mr-1" /> CSV
           </Button>
@@ -151,6 +187,12 @@ export function LogsTimeline() {
           {data.items.map((entry) => {
             const Icon = RESULT_ICON[entry.result] || AlertTriangle
             const iconColor = RESULT_ICON_COLOR[entry.result] || 'text-dark-400'
+            const reason = skipReason(entry, t)
+            const accomplices = (entry.details?.accomplices as AccompliceResult[] | undefined) ?? []
+            // Отложенные шаги этого срабатывания: что и когда выполнится, а что не поставлено и почему
+            const waiting = ((entry.details?.then as ChainStepResult[] | undefined) ?? []).filter(
+              (s) => s.result === 'scheduled' || (s.result === 'skipped' && NOT_QUEUED.includes(s.details?.reason ?? '')),
+            )
 
             return (
               <div
@@ -170,8 +212,13 @@ export function LogsTimeline() {
                     >
                       {resultLabel(entry.result)}
                     </Badge>
+                    {!!entry.details?.delayed && (
+                      <span className="text-[10px] text-dark-300">{t('automations.delayed.badge')}</span>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2 mt-1 text-xs text-dark-400">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-xs text-dark-400">
+                    {/* На телефоне дата — в строке с деталями: справа ей нет места */}
+                    <span className="sm:hidden text-dark-500">{formatDateTime(entry.triggered_at)}</span>
                     <span>{actionTypeLabel(entry.action_taken)}</span>
                     {entry.target_type && (
                       <>
@@ -182,10 +229,38 @@ export function LogsTimeline() {
                         </span>
                       </>
                     )}
+                    {reason && (
+                      <>
+                        <span className="text-dark-600">·</span>
+                        <span className="text-yellow-300/80">{reason}</span>
+                      </>
+                    )}
                   </div>
+                  {accomplices.length > 0 && (
+                    <div className="mt-1 text-xs text-dark-300">
+                      {t('automations.accomplices.summary', {
+                        done: accomplices.filter((a) => a.result === 'success').length,
+                        skipped: accomplices.filter((a) => a.result !== 'success').length,
+                      })}
+                    </div>
+                  )}
+                  {waiting.map((step, i) => (
+                    <div key={i} className="mt-1 flex items-center gap-1.5 text-xs text-dark-300">
+                      <Clock className="h-3 w-3 flex-shrink-0" aria-hidden="true" />
+                      {step.result === 'scheduled'
+                        ? t('automations.delayed.scheduled', {
+                          action: actionTypeLabel(step.action || ''),
+                          time: formatDateTime(step.details?.run_at ?? null),
+                        })
+                        : t('automations.delayed.notQueued', {
+                          action: actionTypeLabel(step.action || ''),
+                          reason: t(`automations.delayed.reasons.${step.details?.reason}`),
+                        })}
+                    </div>
+                  ))}
                 </div>
 
-                <div className="text-xs text-dark-500 flex-shrink-0">
+                <div className="hidden sm:block text-xs text-dark-500 flex-shrink-0">
                   {formatDateTime(entry.triggered_at)}
                 </div>
               </div>

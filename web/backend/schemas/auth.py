@@ -15,6 +15,12 @@ class TelegramAuthData(BaseModel):
     hash: str
 
 
+class TelegramWebAppAuthData(BaseModel):
+    """Telegram Mini App initData (raw query string from window.Telegram.WebApp)."""
+
+    init_data: str = Field(..., min_length=1, max_length=8192)
+
+
 class LoginRequest(BaseModel):
     """Username/password login request."""
 
@@ -119,6 +125,8 @@ class AdminInfo(BaseModel):
     password_is_generated: bool = False
     totp_enabled: bool = False
     unrestricted_user_access: bool = False
+    # Видит не всех юзеров: разделы Bedolaga ему закрыты (см. deps.user_scope_restricted)
+    user_scope_restricted: bool = False
     permissions: List[PermissionEntry] = []
 
 

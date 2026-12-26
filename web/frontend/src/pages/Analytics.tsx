@@ -1,7 +1,8 @@
-import { useState, useMemo, useCallback, useEffect, memo, lazy, Suspense } from 'react'
+import { useState, useMemo, useCallback, useEffect, memo, lazy, Suspense, type ReactNode } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
+import type { TFunction } from 'i18next'
 import { useOpenUser } from '@/lib/useOpenUser'
 import { useTabParam } from '@/lib/useTabParam'
 import { useUrlParam } from '@/lib/useUrlParam'
@@ -26,6 +27,7 @@ import {
   GitCompare,
   CalendarDays,
   Download,
+  Lock,
 } from '@/components/brand/icons'
 import {
   Tooltip as RechartsTooltip,
@@ -38,12 +40,13 @@ import { toast } from 'sonner'
 import client from '@/api/client'
 import { advancedAnalyticsApi } from '@/api/advancedAnalytics'
 import { InteractiveChart } from '@/components/charts/InteractiveChart'
-import type { GeoCity, GeoCityUser, TopUser, NodeFleetItem, RetentionCohort, NodeMetricsHistoryItem, NodeMetricsTimeseriesPoint, GeoBalanceNode, GeoBalanceRecommendation, IpExportItem } from '@/api/advancedAnalytics'
+import { MiddleTruncate } from '@/components/MiddleTruncate'
+import type { GeoCity, GeoCityUser, GeoData, TopUser, NodeFleetItem, RetentionCohort, NodeMetricsHistoryItem, NodeMetricsTimeseriesPoint, GeoBalanceNode, GeoBalanceRecommendation, IpExportItem, TorrentTopUser } from '@/api/advancedAnalytics'
 import { ExportDropdown } from '@/components/ExportDropdown'
 import { exportCSV, exportJSON, formatBytesForExport } from '@/lib/export'
 
-// Lazy-load the map component (leaflet + react-leaflet + clustering)
-const LazyGeoMap = lazy(() => import('@/components/LazyGeoMap'))
+// Lazy-load the geo map (d3-geo + bundled Natural Earth geometry)
+const GeoExplorer = lazy(() => import('@/components/geo/GeoExplorer'))
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { Badge } from '@/components/ui/badge'
@@ -70,7 +73,8 @@ import { InfoTooltip } from '@/components/InfoTooltip'
 import { QueryError } from '@/components/QueryError'
 import { cn } from '@/lib/utils'
 import { useChartTheme } from '@/lib/useChartTheme'
-import { useFormatters } from '@/lib/useFormatters'
+import { parseApiDate, useFormatters } from '@/lib/useFormatters'
+import { getDisplayTimeZone, toZonedDate } from '@/lib/timezone'
 
 // ── Period Switcher ─────────────────────────────────────────────
 
@@ -157,25 +161,27 @@ function DateRangePicker({
   onClear: () => void
 }) {
   const { t } = useTranslation()
+  // На телефоне — отдельной строкой во всю ширину, поля делят её поровну:
+  // по своей ширине два поля даты на узком экране не помещались
   return (
-    <div className="flex items-center gap-1.5">
+    <div className="flex w-full items-center gap-1.5 sm:w-auto">
       <input
         type="date"
         value={dateFrom}
         onChange={(e) => onChange(e.target.value, dateTo)}
-        className="h-7 px-1.5 text-xs rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg)] text-white focus:outline-none focus:ring-1 focus:ring-primary/50"
+        className="h-7 w-0 min-w-0 flex-1 px-1.5 text-xs rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg)] text-white focus:outline-none focus:ring-1 focus:ring-primary/50 sm:w-auto sm:flex-none"
       />
       <span className="text-xs text-muted-foreground">–</span>
       <input
         type="date"
         value={dateTo}
         onChange={(e) => onChange(dateFrom, e.target.value)}
-        className="h-7 px-1.5 text-xs rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg)] text-white focus:outline-none focus:ring-1 focus:ring-primary/50"
+        className="h-7 w-0 min-w-0 flex-1 px-1.5 text-xs rounded-md border border-[var(--glass-border)] bg-[var(--glass-bg)] text-white focus:outline-none focus:ring-1 focus:ring-primary/50 sm:w-auto sm:flex-none"
       />
       {(dateFrom || dateTo) && (
         <button
           onClick={onClear}
-          className="text-xs text-muted-foreground hover:text-white px-1.5 py-0.5 rounded hover:bg-[var(--glass-bg-hover)]"
+          className="shrink-0 text-xs text-muted-foreground hover:text-white px-1.5 py-0.5 rounded hover:bg-[var(--glass-bg-hover)]"
           title={t('common.clear', { defaultValue: 'Clear' })}
           aria-label={t('common.clear', { defaultValue: 'Clear' })}
         >
@@ -193,11 +199,12 @@ function GeoMapCard() {
   const [geoPeriod, setGeoPeriod] = useUrlParam('geo_period', '7d')
   const [geoDateFrom, setGeoDateFrom] = useUrlParam('geo_from', '')
   const [geoDateTo, setGeoDateTo] = useUrlParam('geo_to', '')
-  const chart = useChartTheme()
+  const [geoView, setGeoView] = useUrlParam('geo_view', '')
+  const [geoMetric, setGeoMetric] = useUrlParam('geo_metric', 'users')
 
   const hasCustomDates = Boolean(geoDateFrom)
-  const apiDateFrom = hasCustomDates ? new Date(geoDateFrom).toISOString() : undefined
-  const apiDateTo = hasCustomDates && geoDateTo ? new Date(geoDateTo + 'T23:59:59').toISOString() : undefined
+  const apiDateFrom = hasCustomDates ? geoDateFrom : undefined
+  const apiDateTo = hasCustomDates && geoDateTo ? geoDateTo : undefined
 
   const { data: geoData, isLoading, isError, refetch } = useQuery({
     queryKey: ['advanced-geo', geoPeriod, geoDateFrom, geoDateTo],
@@ -209,21 +216,7 @@ function GeoMapCard() {
   const cities = geoData?.cities || []
   const countries = geoData?.countries || []
 
-  // Compute max count for radius scaling
-  const maxCount = useMemo(
-    () => Math.max(1, ...cities.map((c: GeoCity) => c.count)),
-    [cities],
-  )
-
-  // Map center: if we have cities, use weighted center; otherwise default
-  const center = useMemo(() => {
-    if (cities.length === 0) return [50, 40] as [number, number]
-    const totalWeight = cities.reduce((s: number, c: GeoCity) => s + c.count, 0)
-    if (totalWeight === 0) return [50, 40] as [number, number]
-    const lat = cities.reduce((s: number, c: GeoCity) => s + c.lat * c.count, 0) / totalWeight
-    const lon = cities.reduce((s: number, c: GeoCity) => s + c.lon * c.count, 0) / totalWeight
-    return [lat, lon] as [number, number]
-  }, [cities])
+  const metric = geoMetric === 'ips' ? 'ips' : 'users'
 
   return (
     <Card className="animate-fade-in-up" style={{ animationDelay: '0.1s' }}>
@@ -237,7 +230,7 @@ function GeoMapCard() {
               side="right"
             />
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
             {!hasCustomDates && (
               <PeriodSwitcher
                 value={geoPeriod}
@@ -274,27 +267,16 @@ function GeoMapCard() {
           </div>
         ) : (
           <div className="space-y-4">
-            {/* Map — lazy-loaded with clustering */}
-            <div className="h-[400px] rounded-lg overflow-hidden border border-[var(--glass-border)]/50">
-              <Suspense fallback={
-                <div className="h-full flex items-center justify-center bg-[var(--glass-bg)]">
-                  <div className="w-8 h-8 border-2 border-primary-500/30 border-t-primary-500 rounded-full animate-spin" />
-                </div>
-              }>
-                <LazyGeoMap
-                  cities={cities}
-                  maxCount={maxCount}
-                  center={center}
-                  mapBackground={chart.mapBackground}
-                  mapTileUrl={chart.mapTileUrl}
-                />
-              </Suspense>
-            </div>
-
-            {/* Top countries */}
-            {countries.length > 0 && (
-              <CountryGrid countries={countries} />
-            )}
+            {/* Векторная карта — отдельный чанк вместе с геометрией */}
+            <Suspense fallback={<Skeleton className="h-[400px] w-full rounded-lg" />}>
+              <GeoExplorer
+                data={geoData as GeoData}
+                view={geoView}
+                onViewChange={setGeoView}
+                metric={metric}
+                onMetricChange={setGeoMetric}
+              />
+            </Suspense>
 
             {/* Users by city — collapsible list */}
             {cities.length > 0 && (
@@ -467,12 +449,14 @@ function CityUsersList({
                   {city.city}, {city.country}
                 </span>
                 <div className="flex items-center gap-3 shrink-0">
-                  <span className="text-xs text-muted-foreground">
-                    {t('analytics.geo.totalConnections', { count: city.count, formattedCount: city.count.toLocaleString() })}
-                  </span>
+                  {city.unique_ips != null && (
+                    <span className="text-xs text-muted-foreground">
+                      {t('analytics.geo.ipsCount', { count: city.unique_ips, formatted: city.unique_ips.toLocaleString() })}
+                    </span>
+                  )}
                   {city.unique_users > 0 && (
                     <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
-                      {city.unique_users} {t('analytics.geo.users').toLowerCase()}
+                      {t('analytics.geo.uniqueUsers', { count: city.unique_users })}
                     </Badge>
                   )}
                   {hasUsers && (
@@ -557,45 +541,6 @@ function CityUsersList({
   )
 }
 
-// ── Country Grid (B3 fix — totalConns via useMemo) ──────────────
-
-function CountryGrid({ countries }: { countries: { country: string; country_code: string; count: number }[] }) {
-  const totalConns = useMemo(() => countries.reduce((s, x) => s + x.count, 0), [countries])
-  return (
-    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2">
-      {countries.slice(0, 10).map((c) => {
-        const pct = totalConns > 0 ? ((c.count / totalConns) * 100).toFixed(1) : '0'
-        return (
-          <div
-            key={c.country_code}
-            className="flex items-center gap-2 p-2 rounded-lg bg-[var(--glass-bg-hover)]/30 border border-[var(--glass-border)]"
-          >
-            <span className="text-lg leading-none">
-              {countryFlag(c.country_code)}
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="text-xs font-medium text-white truncate">{c.country}</p>
-              <p className="text-xs text-muted-foreground">
-                {c.count.toLocaleString()} ({pct}%)
-              </p>
-            </div>
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
-/** Convert 2-letter country code to flag emoji */
-function countryFlag(code: string): string {
-  if (!code || code.length !== 2) return '\u{1F310}'
-  const offset = 0x1f1e6
-  const a = code.charCodeAt(0) - 65
-  const b = code.charCodeAt(1) - 65
-  if (a < 0 || a > 25 || b < 0 || b > 25) return '\u{1F310}'
-  return String.fromCodePoint(offset + a, offset + b)
-}
-
 // ── Top Users Card ──────────────────────────────────────────────
 
 function TopUsersCard() {
@@ -607,8 +552,8 @@ function TopUsersCard() {
   const [dateTo, setDateTo] = useState('')
 
   const hasCustomDates = Boolean(dateFrom && dateTo)
-  const apiDateFrom = hasCustomDates ? new Date(dateFrom).toISOString() : undefined
-  const apiDateTo = hasCustomDates ? new Date(dateTo + 'T23:59:59').toISOString() : undefined
+  const apiDateFrom = hasCustomDates ? dateFrom : undefined
+  const apiDateTo = hasCustomDates ? dateTo : undefined
 
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['advanced-top-users', limit, dateFrom, dateTo],
@@ -623,7 +568,7 @@ function TopUsersCard() {
     <Card className="animate-fade-in-up" style={{ animationDelay: '0.2s' }}>
       <CardHeader className="pb-2">
         <div className="flex flex-col gap-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <BarChart3 className="w-5 h-5 text-primary-400" />
               <CardTitle className="text-base">{t('analytics.topUsers.title')}</CardTitle>
@@ -694,9 +639,9 @@ function TopUsersCard() {
               <TableBody>
                 {items.map((user: TopUser, idx: number) => (
                   <TableRow
-                    key={user.uuid}
-                    className="cursor-pointer hover:bg-[var(--glass-bg-hover)]/30"
-                    {...openUser(user.uuid)}
+                    key={user.uuid || user.username}
+                    className={cn(user.uuid && 'cursor-pointer hover:bg-[var(--glass-bg-hover)]/30')}
+                    {...(user.uuid ? openUser(user.uuid) : {})}
                   >
                     <TableCell className="font-mono text-muted-foreground text-xs">
                       {idx + 1}
@@ -707,6 +652,9 @@ function TopUsersCard() {
                         <span className="font-medium text-white text-sm truncate max-w-[200px]">
                           {user.username || user.uuid.slice(0, 8)}
                         </span>
+                        {!user.uuid && (
+                          <span className="text-[10px] text-muted-foreground">{t('analytics.topUsers.deleted')}</span>
+                        )}
                       </div>
                     </TableCell>
                     <TableCell className="hidden sm:table-cell">
@@ -797,14 +745,14 @@ function OnlineTrendCard() {
   const chartData = useMemo(() => {
     const points = data?.points || []
     return points.map((p) => {
-      const dt = new Date(p.timestamp.replace(' ', 'T'))
+      const dt = parseApiDate(p.timestamp.replace(' ', 'T'))
       let label: string
       if (period === '24h') {
-        label = dt.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+        label = dt.toLocaleTimeString(undefined, { timeZone: getDisplayTimeZone(), hour: '2-digit', minute: '2-digit' })
       } else if (period === '30d') {
-        label = dt.toLocaleDateString(undefined, { day: '2-digit', month: '2-digit' })
+        label = dt.toLocaleDateString(undefined, { timeZone: getDisplayTimeZone(), day: '2-digit', month: '2-digit' })
       } else {
-        label = dt.toLocaleString(undefined, { day: '2-digit', month: '2-digit', hour: '2-digit' })
+        label = dt.toLocaleString(undefined, { timeZone: getDisplayTimeZone(), day: '2-digit', month: '2-digit', hour: '2-digit' })
       }
       return { label, value: p.value }
     })
@@ -943,57 +891,27 @@ function TrendsCard() {
   const [trendDateTo, setTrendDateTo] = useUrlParam('trend_to', '')
 
   const hasCustomDates = Boolean(trendDateFrom)
-  const apiDateFrom = hasCustomDates ? new Date(trendDateFrom).toISOString() : undefined
-  const apiDateTo = hasCustomDates && trendDateTo ? new Date(trendDateTo + 'T23:59:59').toISOString() : undefined
+  const apiDateFrom = hasCustomDates ? trendDateFrom : undefined
+  const apiDateTo = hasCustomDates && trendDateTo ? trendDateTo : undefined
 
-  // B1 fix: for traffic, use the real timeseries API (daily consumption)
   const isTraffic = metric === 'traffic'
-  const tsPeriod = period === '90d' ? '30d' : period
 
-  // Previous period for comparison
-  const prevPeriodMap: Record<string, string> = { '7d': '7d', '30d': '30d', '90d': '90d' }
-  const prevPeriod = prevPeriodMap[period] || '30d'
-
-  const { data: trendsData, isLoading: trendsLoading, isError: trendsError, refetch: trendsRefetch } = useQuery({
+  const { data: trendsData, isLoading, isError, refetch } = useQuery({
     queryKey: ['advanced-trends', metric, period, trendDateFrom, trendDateTo],
     queryFn: () => advancedAnalyticsApi.trends(metric, period, apiDateFrom, apiDateTo),
     staleTime: 60_000,
     refetchInterval: 60_000,
-    enabled: !isTraffic,
   })
 
-  const { data: tsData, isLoading: tsLoading, isError: tsError, refetch: tsRefetch } = useQuery({
-    queryKey: ['timeseries', tsPeriod, 'traffic'],
-    queryFn: () => advancedAnalyticsApi.timeseries(tsPeriod, 'traffic'),
-    staleTime: 30_000,
-    refetchInterval: 60_000,
-    enabled: isTraffic,
-  })
-
-  // F5: comparison — fetch previous period
+  // Сравнение — с предыдущим окном той же длины, сразу перед выбранным
   const { data: prevTrendsData } = useQuery({
-    queryKey: ['advanced-trends', metric, prevPeriod, 'prev'],
-    queryFn: () => advancedAnalyticsApi.trends(metric, prevPeriod),
+    queryKey: ['advanced-trends', metric, period, trendDateFrom, trendDateTo, 'prev'],
+    queryFn: () => advancedAnalyticsApi.trends(metric, period, apiDateFrom, apiDateTo, true),
     staleTime: 60_000,
-    enabled: compare && !isTraffic,
+    enabled: compare,
   })
 
-  const isLoading = isTraffic ? tsLoading : trendsLoading
-  const isError = isTraffic ? tsError : trendsError
-  const refetch = isTraffic ? tsRefetch : trendsRefetch
-
-  // Normalize data from both APIs into same chartData format
   const { chartData, growth } = useMemo(() => {
-    if (isTraffic) {
-      const points = tsData?.points || []
-      const mapped = points.map((p) => ({
-        date: formatDate(p.timestamp.split('T')[0]),
-        rawDate: p.timestamp.split('T')[0],
-        value: p.value,
-      }))
-      const totalGrowth = points.reduce((s, p) => s + p.value, 0)
-      return { chartData: mapped, growth: totalGrowth }
-    }
     const series = trendsData?.series || []
     const prevSeries = compare ? (prevTrendsData?.series || []) : []
 
@@ -1004,22 +922,26 @@ function TrendsCard() {
       prevValue: prevSeries[i]?.value ?? undefined,
     }))
     return { chartData: mapped, growth: trendsData?.total_growth || 0 }
-  }, [isTraffic, tsData, trendsData, compare, prevTrendsData])
+  }, [trendsData, compare, prevTrendsData])
 
   const formatBytesShort = (bytes: number): string => {
     if (bytes <= 0) return '0'
     const k = 1024
-    const sizes = ['B', 'K', 'M', 'G', 'T']
+    const sizes = ['B', 'K', 'M', 'G', 'T', 'P']
     const i = Math.floor(Math.log(bytes) / Math.log(k))
     if (i < 0 || i >= sizes.length) return '0'
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + sizes[i]
   }
 
-  const periodLabel = period === '7d'
-    ? t('analytics.trends.last7d')
-    : period === '30d'
-      ? t('analytics.trends.last30d')
-      : t('analytics.trends.last90d')
+  const periodLabel = hasCustomDates
+    ? `${formatDate(trendDateFrom)} — ${trendDateTo ? formatDate(trendDateTo) : t('analytics.trends.today')}`
+    : period === '7d'
+      ? t('analytics.trends.last7d')
+      : period === '30d'
+        ? t('analytics.trends.last30d')
+        : period === '90d'
+          ? t('analytics.trends.last90d')
+          : t('analytics.periods.all')
 
   return (
     <Card className="animate-fade-in-up" style={{ animationDelay: '0.3s' }}>
@@ -1033,8 +955,8 @@ function TrendsCard() {
               side="right"
             />
           </div>
-          <div className="flex items-center gap-2">
-            {!isTraffic && !hasCustomDates && (
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+            {period !== 'all' && (
               <Button
                 variant={compare ? 'default' : 'outline'}
                 size="sm"
@@ -1082,11 +1004,19 @@ function TrendsCard() {
           <div>
             <p className="text-sm font-medium text-white">
               {t(`analytics.trends.metric.${metric}`)}: {growth >= 0 ? '+' : ''}
-              {metric === 'traffic' ? formatBytes(Math.abs(growth)) : growth.toLocaleString()}
+              {isTraffic ? formatBytes(Math.abs(growth)) : growth.toLocaleString()}
             </p>
             <p className="text-xs text-muted-foreground">
               {periodLabel}
+              {compare && prevTrendsData && (
+                <> · {t('analytics.trends.previousPeriod')}: {isTraffic
+                  ? formatBytes(prevTrendsData.total_growth)
+                  : prevTrendsData.total_growth.toLocaleString()}</>
+              )}
             </p>
+            {isTraffic && (
+              <p className="text-[11px] text-muted-foreground mt-0.5">{t('analytics.trends.trafficUtcHint')}</p>
+            )}
           </div>
         </div>
 
@@ -1109,7 +1039,7 @@ function TrendsCard() {
             tooltip={<TrendTooltip metric={metric} />}
             onRangeSelect={(from, to) => { setTrendDateFrom(from.slice(0, 10)); setTrendDateTo(to.slice(0, 10)) }}
             series={
-              compare && !isTraffic
+              compare
                 ? [
                     { key: 'value', name: t(`analytics.trends.metric.${metric}`) },
                     { key: 'prevValue', name: t('analytics.trends.compare', { defaultValue: 'Compare' }), dashed: true },
@@ -1352,8 +1282,9 @@ function ProvidersCard() {
 
 function IpExportDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   const { t } = useTranslation()
-  const today = new Date().toISOString().slice(0, 10)
-  const weekAgo = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10)
+  // Дни — по часам панели, как их поймёт бэкенд
+  const today = toZonedDate(new Date())
+  const weekAgo = toZonedDate(new Date(Date.now() - 7 * 86400_000))
 
   const [dateFrom, setDateFrom] = useState(weekAgo)
   const [dateTo, setDateTo] = useState(today)
@@ -1364,6 +1295,7 @@ function IpExportDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
   const [loading, setLoading] = useState(false)
   const [preview, setPreview] = useState<IpExportItem[] | null>(null)
   const [totalCount, setTotalCount] = useState(0)
+  const [truncated, setTruncated] = useState(false)
 
   const { data: nodesData } = useQuery<{ items?: { uuid: string; name: string }[] }>({
     queryKey: ['nodes-list-for-export'],
@@ -1385,6 +1317,7 @@ function IpExportDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
       })
       setPreview(resp.items.slice(0, 50))
       setTotalCount(resp.total)
+      setTruncated(Boolean(resp.truncated))
     } catch {
       toast.error(t('common.error', { defaultValue: 'Error' }))
     } finally {
@@ -1406,6 +1339,7 @@ function IpExportDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
         ip: ip.ip,
         username: ip.username || '',
         node: ip.node_name || '',
+        connections: ip.connections ?? '',
         country: ip.country_code || '',
         city: ip.city || '',
         asn: ip.asn ? `AS${ip.asn}` : '',
@@ -1418,6 +1352,7 @@ function IpExportDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
         connected_at: ip.connected_at || '',
       })), `ips-${dateFrom}-${dateTo}`)
       toast.success(`${t('common.exported', { defaultValue: 'Exported' })}: ${resp.total} IP`)
+      if (resp.truncated) toast.warning(t('analytics.providers.exportTruncated', { count: resp.total }))
     } catch {
       toast.error(t('common.error', { defaultValue: 'Error' }))
     } finally {
@@ -1515,6 +1450,11 @@ function IpExportDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
             <p className="text-xs text-muted-foreground mb-2">
               {t('analytics.providers.found', { defaultValue: 'Found' })}: <span className="text-white font-medium">{totalCount}</span> IP
               {totalCount > 50 && ` (${t('analytics.providers.showing', { defaultValue: 'showing first' })} 50)`}
+              {truncated && (
+                <span className="block text-amber-400 mt-0.5">
+                  {t('analytics.providers.exportTruncated', { count: totalCount })}
+                </span>
+              )}
             </p>
             <div className="max-h-48 overflow-auto rounded border border-[var(--glass-border)]">
               <table className="w-full text-xs">
@@ -1532,7 +1472,9 @@ function IpExportDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (
                     <tr key={i} className="border-t border-[var(--glass-border)]/30 hover:bg-[var(--glass-bg-hover)]">
                       <td className="p-1.5 pl-2 font-mono">{ip.ip}</td>
                       <td className="p-1.5 truncate max-w-[120px]">{ip.username || '—'}</td>
-                      <td className="p-1.5 truncate max-w-[100px]">{ip.node_name || '—'}</td>
+                      <td className="p-1.5 max-w-[100px]">
+                        {ip.node_name ? <MiddleTruncate text={ip.node_name} /> : '—'}
+                      </td>
                       <td className="p-1.5">{ip.country_code || '—'}</td>
                       <td className="p-1.5 truncate max-w-[150px]">{ip.asn_org || '—'}</td>
                     </tr>
@@ -1578,8 +1520,8 @@ function NodesTrafficCard() {
   const dateFrom = dateFromRaw || defaultFrom
   const dateTo = dateToRaw || defaultTo
 
-  const apiDateFrom = new Date(dateFrom).toISOString()
-  const apiDateTo = new Date(dateTo + 'T23:59:59').toISOString()
+  const apiDateFrom = dateFrom
+  const apiDateTo = dateTo
 
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['nodes-traffic', dateFrom, dateTo],
@@ -1684,7 +1626,8 @@ function NodesCard() {
   const nodes: NodeFleetItem[] = data?.nodes || []
   const totalNodes = data?.total || 0
   const onlineNodes = data?.online || 0
-  const offlineNodes = totalNodes - onlineNodes
+  // Выключенные вручную — не «упавшие»
+  const offlineNodes = data?.offline ?? nodes.filter((n) => !n.is_connected && !n.is_disabled).length
 
   const avgCpu = useMemo(() => {
     const vals = nodes.filter((n) => n.cpu_usage != null && n.is_connected).map((n) => n.cpu_usage!)
@@ -1756,7 +1699,7 @@ function NodesCard() {
           <ExportDropdown
             disabled={nodes.length === 0}
             onExportCSV={() => exportCSV(nodes.map((n) => ({
-              name: n.name, status: n.is_connected ? 'online' : n.is_disabled ? 'disabled' : 'offline',
+              name: n.name, status: n.is_disabled ? 'disabled' : n.is_connected ? 'online' : 'offline',
               cpu: n.cpu_usage != null ? `${n.cpu_usage}%` : '', ram: n.memory_usage != null ? `${n.memory_usage}%` : '',
               users_online: n.users_online, traffic_today: formatBytesForExport(n.traffic_today_bytes),
               uptime: formatUptime(n.uptime_seconds),
@@ -1792,6 +1735,8 @@ function NodesCard() {
               <Skeleton key={i} className="h-12 w-full" />
             ))}
           </div>
+        ) : !canViewFleet ? (
+          <FleetPermissionHint />
         ) : isError ? (
           <QueryError onRetry={refetch} />
         ) : nodes.length === 0 ? (
@@ -1900,15 +1845,30 @@ const ResourceBar = memo(function ResourceBar({ value }: { value: number }) {
 
 const METRIC_COLORS = { cpu: '#ef4444', memory: '#f59e0b', disk: '#3b82f6' }
 
+/** Метрики нод — из Fleet: без права fleet:view их не видно. */
+function FleetPermissionHint() {
+  const { t } = useTranslation()
+  return (
+    <div className="h-32 flex items-center justify-center text-muted-foreground">
+      <div className="text-center">
+        <Lock className="w-10 h-10 mx-auto mb-2 opacity-30" />
+        <p className="text-sm">{t('analytics.nodes.noFleetPermission')}</p>
+      </div>
+    </div>
+  )
+}
+
 function NodeMetricsHistoryCard() {
   const { t } = useTranslation()
   const [period, setPeriod] = useState('24h')
+  const canViewFleet = usePermissionStore((s) => s.hasPermission)('fleet', 'view')
 
   const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['node-metrics-history', period],
     queryFn: () => advancedAnalyticsApi.nodeMetricsHistory(period),
     staleTime: 60_000,
     refetchInterval: 60_000,
+    enabled: canViewFleet,
   })
 
   const nodes: NodeMetricsHistoryItem[] = Array.isArray(data?.nodes) ? data!.nodes : []
@@ -1922,12 +1882,14 @@ function NodeMetricsHistoryCard() {
       const cpuVals = vals.map((v) => v.cpu).filter((v): v is number => v !== null)
       const memVals = vals.map((v) => v.memory).filter((v): v is number => v !== null)
       const diskVals = vals.map((v) => v.disk).filter((v): v is number => v !== null)
-      const ts = point.timestamp
+      // Точка — момент в UTC; подписи — на часах панели
+      const dt = parseApiDate(point.timestamp)
+      const timeZone = getDisplayTimeZone()
       const label = period === '30d'
-        ? ts.slice(5, 10)
+        ? dt.toLocaleDateString(undefined, { timeZone, day: '2-digit', month: '2-digit' })
         : period === '7d'
-          ? `${ts.slice(5, 10)} ${ts.slice(11, 13)}h`
-          : ts.slice(11, 16)
+          ? dt.toLocaleString(undefined, { timeZone, day: '2-digit', month: '2-digit', hour: '2-digit' })
+          : dt.toLocaleTimeString(undefined, { timeZone, hour: '2-digit', minute: '2-digit' })
       return {
         time: label,
         cpu: cpuVals.length ? Math.round(cpuVals.reduce((a, b) => a + b, 0) / cpuVals.length * 10) / 10 : null,
@@ -1969,7 +1931,9 @@ function NodeMetricsHistoryCard() {
         </div>
       </CardHeader>
       <CardContent>
-        {isLoading ? (
+        {!canViewFleet ? (
+          <FleetPermissionHint />
+        ) : isLoading ? (
           <Skeleton className="h-64 w-full" />
         ) : isError ? (
           <QueryError onRetry={refetch} />
@@ -2224,6 +2188,9 @@ function ChurnCard() {
 
   const series = Array.isArray(data?.series) ? data!.series : []
   const avgChurn = data?.avg_churn ?? 0
+  // Активность берётся из подключений, а они хранятся ограниченно
+  const retentionDays = data?.connections_retention_days ?? 0
+  const beyondRetention = retentionDays > 0 && parseInt(months, 10) * 30 > retentionDays
 
   return (
     <Card className="animate-fade-in-up" style={{ animationDelay: '0.3s' }}>
@@ -2276,6 +2243,11 @@ function ChurnCard() {
             <span className="text-sm font-medium text-white">{series.length}</span>
           </div>
         </div>
+        {beyondRetention && (
+          <p className="text-xs text-amber-400/90 mb-3">
+            {t('analytics.churn.retentionHint', { days: retentionDays })}
+          </p>
+        )}
 
         {isLoading ? (
           <Skeleton className="h-64 w-full" />
@@ -2294,9 +2266,9 @@ function ChurnCard() {
               height={260}
               exportName="churn-retention"
               series={[
-                { key: 'active_users', name: 'Active', color: '#06b6d4' },
-                { key: 'new_users', name: 'New', color: '#10b981' },
-                { key: 'churned_users', name: 'Churned', color: '#ef4444' },
+                { key: 'active_users', name: t('analytics.churn.active'), color: '#06b6d4' },
+                { key: 'new_users', name: t('analytics.churn.new'), color: '#10b981' },
+                { key: 'churned_users', name: t('analytics.churn.churned'), color: '#ef4444' },
               ]}
             />
 
@@ -2309,19 +2281,19 @@ function ChurnCard() {
                       {t('analytics.churn.period', { defaultValue: 'Period' })}
                     </TableHead>
                     <TableHead className="text-xs text-right">
-                      Active
+                      {t('analytics.churn.active')}
                       <span className="block text-[10px] text-muted-foreground font-normal">{t('analytics.churn.activeSub')}</span>
                     </TableHead>
                     <TableHead className="text-xs text-right">
-                      New
+                      {t('analytics.churn.new')}
                       <span className="block text-[10px] text-muted-foreground font-normal">{t('analytics.churn.newSub')}</span>
                     </TableHead>
                     <TableHead className="text-xs text-right">
-                      Churned
+                      {t('analytics.churn.churned')}
                       <span className="block text-[10px] text-muted-foreground font-normal">{t('analytics.churn.churnedSub')}</span>
                     </TableHead>
                     <TableHead className="text-xs text-center">
-                      Churn %
+                      {t('analytics.churn.churnPct')}
                       <span className="block text-[10px] text-muted-foreground font-normal">{t('analytics.churn.churnPctSub')}</span>
                     </TableHead>
                   </TableRow>
@@ -2360,57 +2332,71 @@ function ChurnCard() {
 function LtvCard() {
   const { t } = useTranslation()
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ['advanced-ltv'],
     queryFn: () => advancedAnalyticsApi.ltv(),
     refetchInterval: 300_000,
   })
 
-  const avgDays = data?.avg_lifetime_days ?? 0
-  const ltv = data?.estimated_ltv ?? 0
-  const sampleSize = data?.sample_size ?? 0
+  const rub = (v: number | null | undefined) => (v == null
+    ? '—'
+    : new Intl.NumberFormat(undefined, { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 }).format(v))
+
+  const tiles = data ? [
+    {
+      value: data.avg_lifetime_days.toFixed(0),
+      label: t('analytics.ltv.avgLifetime'),
+      sub: t('analytics.ltv.avgLifetimeSub', { count: data.sample_size }),
+      accent: false,
+    },
+    { value: rub(data.arpu_month), label: t('analytics.ltv.arpu'), sub: t('analytics.ltv.arpuSub'), accent: false },
+    { value: rub(data.ltv), label: t('analytics.ltv.estimatedLtv'), sub: t('analytics.ltv.estimatedLtvSub'), accent: true },
+    {
+      value: rub(data.cost_per_user_month),
+      label: t('analytics.ltv.costPerUser'),
+      sub: t('analytics.ltv.costPerUserSub', { count: data.active_users }),
+      accent: false,
+    },
+  ] : []
 
   return (
     <Card className="animate-fade-in-up" style={{ animationDelay: '0.4s' }}>
       <CardHeader className="pb-2">
         <div className="flex items-center gap-2">
           <Activity className="w-5 h-5 text-primary-400" />
-          <CardTitle className="text-base">
-            {t('analytics.ltv.title', { defaultValue: 'User Lifetime Value' })}
-          </CardTitle>
-          <InfoTooltip
-            text={t('analytics.ltv.tooltip')}
-            side="right"
-          />
+          <CardTitle className="text-base">{t('analytics.ltv.title')}</CardTitle>
+          <InfoTooltip text={t('analytics.ltv.tooltip')} side="right" />
         </div>
       </CardHeader>
       <CardContent>
         {isLoading ? (
           <Skeleton className="h-20 w-full" />
+        ) : isError || !data ? (
+          <QueryError onRetry={refetch} />
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="flex flex-col items-center gap-1 p-4 rounded-lg bg-[var(--glass-bg-hover)]/30 border border-[var(--glass-border)]">
-              <span className="text-2xl font-bold text-white">{avgDays.toFixed(0)}</span>
-              <span className="text-xs text-muted-foreground text-center">
-                {t('analytics.ltv.avgLifetime', { defaultValue: 'Avg Lifetime (days)' })}
-              </span>
-              <span className="text-[10px] text-muted-foreground">{t('analytics.ltv.avgLifetimeSub')}</span>
+          <>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              {tiles.map((tile) => (
+                <div
+                  key={tile.label}
+                  className="flex flex-col items-center gap-1 p-4 rounded-lg bg-[var(--glass-bg-hover)]/30 border border-[var(--glass-border)]"
+                >
+                  <span className={cn('text-2xl font-bold tabular-nums', tile.accent ? 'text-primary-400' : 'text-white')}>
+                    {tile.value}
+                  </span>
+                  <span className="text-xs text-muted-foreground text-center">{tile.label}</span>
+                  <span className="text-[10px] text-muted-foreground text-center">{tile.sub}</span>
+                </div>
+              ))}
             </div>
-            <div className="flex flex-col items-center gap-1 p-4 rounded-lg bg-[var(--glass-bg-hover)]/30 border border-[var(--glass-border)]">
-              <span className="text-2xl font-bold text-primary-400">${ltv.toFixed(2)}</span>
-              <span className="text-xs text-muted-foreground text-center">
-                {t('analytics.ltv.estimatedLtv', { defaultValue: 'Estimated LTV' })}
-              </span>
-              <span className="text-[10px] text-muted-foreground">{t('analytics.ltv.estimatedLtvSub')}</span>
-            </div>
-            <div className="flex flex-col items-center gap-1 p-4 rounded-lg bg-[var(--glass-bg-hover)]/30 border border-[var(--glass-border)]">
-              <span className="text-2xl font-bold text-white">{sampleSize.toLocaleString()}</span>
-              <span className="text-xs text-muted-foreground text-center">
-                {t('analytics.ltv.sampleSize', { defaultValue: 'Sample Size' })}
-              </span>
-              <span className="text-[10px] text-muted-foreground">{t('analytics.ltv.sampleSizeSub')}</span>
-            </div>
-          </div>
+            <p className="text-xs text-muted-foreground mt-3">
+              {data.revenue_source === 'ok'
+                ? t('analytics.ltv.revenueLine', { revenue: rub(data.revenue_30d), count: data.paying_users ?? 0 })
+                : data.revenue_source === 'not_configured'
+                  ? t('analytics.ltv.bedolagaNotConfigured')
+                  : t('analytics.ltv.bedolagaUnavailable')}
+            </p>
+          </>
         )}
       </CardContent>
     </Card>
@@ -2419,6 +2405,22 @@ function LtvCard() {
 
 
 // ── Geo-Balance ─────────────────────────────────────────────────
+
+/** Рекомендация приходит кодом с параметрами — текст собираем тут. */
+function recommendationText(rec: GeoBalanceRecommendation, t: TFunction): string {
+  if (rec.type === 'overloaded') {
+    const reasons = (rec.reasons || [])
+      .map((r) => `${t(`analytics.geoBalance.metric.${r.metric}`)} ${r.value}%`)
+      .join(', ')
+    return t('analytics.geoBalance.rec.overloaded', { node: rec.node, reasons })
+  }
+  if (rec.type === 'unbalanced') {
+    return t('analytics.geoBalance.rec.unbalanced', {
+      node: rec.node, users: rec.users_online ?? 0, median: rec.median ?? 0,
+    })
+  }
+  return rec.message || rec.type
+}
 
 function GeoBalanceCard() {
   const { t } = useTranslation()
@@ -2500,7 +2502,7 @@ function GeoBalanceCard() {
                     'px-3 py-2 rounded-lg border text-sm',
                     rec.severity === 'critical' ? 'bg-red-500/10 border-red-500/30 text-red-300' : 'bg-yellow-500/10 border-yellow-500/30 text-yellow-300',
                   )}>
-                    {rec.message}
+                    {recommendationText(rec, t)}
                   </div>
                 ))}
               </div>
@@ -2595,7 +2597,7 @@ function TorrentAnalyticsCard() {
   const timeseries = Array.isArray(data?.timeseries) ? data!.timeseries : []
   const topUsers = Array.isArray(data?.top_users) ? data!.top_users : []
   const topDest = Array.isArray(data?.top_destinations) ? data!.top_destinations : []
-  const topNodes = Array.isArray(data?.top_nodes) ? data!.top_nodes : []
+  const panel = data?.panel ?? null
 
   const chartData = useMemo(
     () => timeseries.map((p) => ({ date: p.date?.slice(5, 10) ?? '', events: p.events, users: p.users })),
@@ -2608,15 +2610,16 @@ function TorrentAnalyticsCard() {
         <div className="flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center gap-2">
             <Shield className="w-5 h-5 text-red-400" />
-            <CardTitle className="text-base">{t('analytics.torrent.title', { defaultValue: 'P2P / Torrent Activity' })}</CardTitle>
+            <CardTitle className="text-base">{t('analytics.torrent.title')}</CardTitle>
+            <InfoTooltip text={t('analytics.torrent.tooltip')} side="right" />
           </div>
           <PeriodSwitcher
             value={days}
             onChange={setDays}
             options={[
-              { value: '7', label: '7d' },
-              { value: '30', label: '30d' },
-              { value: '90', label: '90d' },
+              { value: '7', label: t('analytics.periods.7d') },
+              { value: '30', label: t('analytics.periods.30d') },
+              { value: '90', label: t('analytics.periods.90d') },
               { value: '3650', label: t('analytics.periods.all') },
             ]}
           />
@@ -2627,106 +2630,143 @@ function TorrentAnalyticsCard() {
           <Skeleton className="h-64 w-full" />
         ) : isError ? (
           <QueryError onRetry={refetch} />
-        ) : !summary.total_events ? (
+        ) : !summary.total_events && !panel?.summary.total_events ? (
           <div className="flex items-center justify-center h-40 text-muted-foreground text-sm">
-            <p>{t('analytics.torrent.noData', { defaultValue: 'No torrent events detected' })}</p>
+            <p>{t('analytics.torrent.noData')}</p>
           </div>
         ) : (
-          <div className="space-y-4">
-            {/* Summary badges */}
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              {[
-                { label: t('analytics.torrent.totalEvents', { defaultValue: 'Events' }), value: summary.total_events, color: 'text-red-400' },
-                ...(summary.reports_last_24h != null ? [{ label: t('analytics.torrent.last24h', { defaultValue: 'Last 24h' }), value: summary.reports_last_24h, color: 'text-red-300' }] : []),
-                { label: t('analytics.torrent.uniqueUsers', { defaultValue: 'Users' }), value: summary.unique_users, color: 'text-orange-400' },
-                { label: t('analytics.torrent.affectedNodes', { defaultValue: 'Nodes' }), value: summary.affected_nodes, color: 'text-blue-400' },
-              ].map((s) => (
-                <div key={s.label} className="bg-[var(--glass-bg)] rounded-lg p-3 text-center">
-                  <p className={cn('text-xl font-bold', s.color)}>{s.value.toLocaleString()}</p>
-                  <p className="text-xs text-muted-foreground mt-0.5">{s.label}</p>
-                </div>
-              ))}
-            </div>
+          <div className="space-y-5">
+            {summary.total_events > 0 ? (
+              <div className="space-y-4">
+                <TorrentStatGrid stats={[
+                  { label: t('analytics.torrent.totalEvents'), value: summary.total_events, color: 'text-red-400' },
+                  { label: t('analytics.torrent.uniqueUsers'), value: summary.unique_users, color: 'text-orange-400' },
+                  { label: t('analytics.torrent.uniqueDestinations'), value: summary.unique_destinations, color: 'text-yellow-400' },
+                  { label: t('analytics.torrent.affectedNodes'), value: summary.affected_nodes, color: 'text-blue-400' },
+                ]} />
 
-            {/* Timeline chart */}
-            {chartData.length > 1 && (
-              <InteractiveChart
-                data={chartData}
-                xKey="date"
-                height={192}
-                exportName="torrent-timeline"
-                series={[
-                  { key: 'events', name: t('analytics.torrent.events', { defaultValue: 'Events' }), color: '#ef4444' },
-                  { key: 'users', name: t('analytics.torrent.users', { defaultValue: 'Users' }), color: '#f97316' },
-                ]}
-              />
+                {chartData.length > 1 && (
+                  <InteractiveChart
+                    data={chartData}
+                    xKey="date"
+                    height={192}
+                    exportName="torrent-timeline"
+                    series={[
+                      { key: 'events', name: t('analytics.torrent.events'), color: '#ef4444' },
+                      { key: 'users', name: t('analytics.torrent.users'), color: '#f97316' },
+                    ]}
+                  />
+                )}
+
+                <div className="grid md:grid-cols-2 gap-4">
+                  {topDest.length > 0 && (
+                    <TorrentList title={t('analytics.torrent.topDestinations')}>
+                      {topDest.map((d, i) => (
+                        <div key={i} className="flex items-center justify-between bg-[var(--glass-bg)] rounded px-3 py-1.5 text-xs">
+                          <span className="text-white/80 truncate max-w-[200px]" title={d.destination}>{d.destination}</span>
+                          <div className="flex gap-3 text-muted-foreground shrink-0">
+                            <span>{t('analytics.torrent.eventsCount', { count: d.events })}</span>
+                            <span>{t('analytics.torrent.usersCount', { count: d.users })}</span>
+                          </div>
+                        </div>
+                      ))}
+                    </TorrentList>
+                  )}
+                  {topUsers.length > 0 && (
+                    <TorrentList title={t('analytics.torrent.topUsers')}>
+                      {topUsers.map((u, i) => (
+                        <TorrentUserRow key={i} user={u} openUser={openUser} />
+                      ))}
+                    </TorrentList>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p className="text-sm text-muted-foreground">{t('analytics.torrent.noAgentEvents')}</p>
             )}
 
-            {/* Top destinations + Top users side by side */}
-            <div className="grid md:grid-cols-2 gap-4">
-              {/* Top destinations */}
-              {topDest.length > 0 && (
+            {panel && panel.summary.total_events > 0 && (
+              <div className="space-y-4 pt-4 border-t border-[var(--glass-border)]">
                 <div>
-                  <h4 className="text-sm font-medium text-muted-foreground mb-2">
-                    {t('analytics.torrent.topDestinations', { defaultValue: 'Top Trackers' })}
-                  </h4>
-                  <div className="space-y-1.5 max-h-60 overflow-y-auto">
-                    {topDest.map((d, i) => (
-                      <div key={i} className="flex items-center justify-between bg-[var(--glass-bg)] rounded px-3 py-1.5 text-xs">
-                        <span className="text-white/80 truncate max-w-[200px]" title={d.destination}>{d.destination}</span>
-                        <div className="flex gap-3 text-muted-foreground shrink-0">
-                          <span>{d.events} evt</span>
-                          <span>{d.users} usr</span>
+                  <h4 className="text-sm font-medium text-white">{t('analytics.torrent.panelTitle')}</h4>
+                  <p className="text-xs text-muted-foreground">{t('analytics.torrent.panelHint')}</p>
+                </div>
+                <TorrentStatGrid stats={[
+                  { label: t('analytics.torrent.totalEvents'), value: panel.summary.total_events, color: 'text-red-400' },
+                  { label: t('analytics.torrent.last24h'), value: panel.summary.reports_last_24h ?? 0, color: 'text-red-300' },
+                  { label: t('analytics.torrent.uniqueUsers'), value: panel.summary.unique_users, color: 'text-orange-400' },
+                  { label: t('analytics.torrent.affectedNodes'), value: panel.summary.affected_nodes, color: 'text-blue-400' },
+                ]} />
+                <div className="grid md:grid-cols-2 gap-4">
+                  {panel.top_users.length > 0 && (
+                    <TorrentList title={t('analytics.torrent.topUsers')}>
+                      {panel.top_users.map((u, i) => (
+                        <TorrentUserRow key={i} user={u} openUser={openUser} />
+                      ))}
+                    </TorrentList>
+                  )}
+                  {panel.top_nodes.length > 0 && (
+                    <TorrentList title={t('analytics.torrent.topNodes')}>
+                      {panel.top_nodes.map((n, i) => (
+                        <div key={i} className="flex items-center justify-between bg-[var(--glass-bg)] rounded px-3 py-1.5 text-xs">
+                          <span className="flex items-center gap-1 min-w-0 max-w-[200px] text-white/80">
+                            {n.country_code && <span className="shrink-0">{n.country_code}</span>}
+                            <MiddleTruncate text={n.name} />
+                          </span>
+                          <Badge variant="secondary" className="text-[10px]">{n.total}</Badge>
                         </div>
-                      </div>
-                    ))}
-                  </div>
+                      ))}
+                    </TorrentList>
+                  )}
                 </div>
-              )}
-
-              {/* Top users */}
-              {topUsers.length > 0 && (
-                <div>
-                  <h4 className="text-sm font-medium text-muted-foreground mb-2">
-                    {t('analytics.torrent.topUsers', { defaultValue: 'Top Violators' })}
-                  </h4>
-                  <div className="space-y-1.5 max-h-60 overflow-y-auto">
-                    {topUsers.map((u, i) => (
-                      <div key={i} className="flex items-center justify-between bg-[var(--glass-bg)] rounded px-3 py-1.5 text-xs">
-                        <span
-                          className="text-white/80 font-mono truncate max-w-[200px] cursor-pointer hover:text-primary hover:underline transition-colors"
-                          {...openUser(u.user_uuid)}
-                        >
-                          {u.username || (u.user_uuid ? `${u.user_uuid.slice(0, 8)}...` : '?')}
-                        </span>
-                        <Badge variant="destructive" className="text-[10px]">{u.event_count}</Badge>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Top nodes */}
-              {topNodes.length > 0 && (
-                <div>
-                  <h4 className="text-sm font-medium text-muted-foreground mb-2">
-                    {t('analytics.torrent.topNodes', { defaultValue: 'Top Nodes' })}
-                  </h4>
-                  <div className="space-y-1.5 max-h-60 overflow-y-auto">
-                    {topNodes.map((n, i) => (
-                      <div key={i} className="flex items-center justify-between bg-[var(--glass-bg)] rounded px-3 py-1.5 text-xs">
-                        <span className="text-white/80 truncate max-w-[200px]">{n.country_code && <span className="mr-1">{n.country_code}</span>}{n.name}</span>
-                        <Badge variant="secondary" className="text-[10px]">{n.total}</Badge>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         )}
       </CardContent>
     </Card>
+  )
+}
+
+function TorrentStatGrid({ stats }: { stats: { label: string; value: number; color: string }[] }) {
+  return (
+    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+      {stats.map((s) => (
+        <div key={s.label} className="bg-[var(--glass-bg)] rounded-lg p-3 text-center">
+          <p className={cn('text-xl font-bold', s.color)}>{s.value.toLocaleString()}</p>
+          <p className="text-xs text-muted-foreground mt-0.5">{s.label}</p>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function TorrentList({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div>
+      <h4 className="text-sm font-medium text-muted-foreground mb-2">{title}</h4>
+      <div className="space-y-1.5 max-h-60 overflow-y-auto">{children}</div>
+    </div>
+  )
+}
+
+function TorrentUserRow({ user, openUser }: {
+  user: TorrentTopUser
+  openUser: ReturnType<typeof useOpenUser>
+}) {
+  return (
+    <div className="flex items-center justify-between bg-[var(--glass-bg)] rounded px-3 py-1.5 text-xs">
+      <span
+        className={cn(
+          'text-white/80 font-mono truncate max-w-[200px]',
+          user.user_uuid && 'cursor-pointer hover:text-primary hover:underline transition-colors',
+        )}
+        {...(user.user_uuid ? openUser(user.user_uuid) : {})}
+      >
+        {user.username || (user.user_uuid ? `${user.user_uuid.slice(0, 8)}...` : '?')}
+      </span>
+      <Badge variant="destructive" className="text-[10px]">{user.event_count}</Badge>
+    </div>
   )
 }
 

@@ -1,8 +1,10 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
-import { useFormatters, formatDateShortUtil } from '@/lib/useFormatters'
+import { useFormatters, formatDateShortUtil, parseApiDate } from '@/lib/useFormatters'
+import { fromZonedInputValue, timeZoneLabel, toZonedInputValue } from '@/lib/timezone'
+import { InteractiveChart, type ChartSeries } from '@/components/charts/InteractiveChart'
 import { translateBackendError } from '@/lib/mutationToast'
 import {
   ArrowLeft,
@@ -37,10 +39,13 @@ import {
   KeyRound,
   Bot,
   MessageSquare,
+  Gauge,
 } from '@/components/brand/icons'
 import { toast } from 'sonner'
 import client from '../api/client'
 import { useHasPermission } from '../components/PermissionGate'
+import { AuditHistory } from '@/components/AuditHistory'
+import { ThrottleDialog, useActiveThrottle } from '@/components/ThrottleDialog'
 import { usePermissionStore } from '@/store/permissionStore'
 
 import { Button } from '@/components/ui/button'
@@ -64,7 +69,7 @@ import {
 import { ConfirmDialog } from '@/components/ConfirmDialog'
 import { cn } from '@/lib/utils'
 import { QRCodeSVG } from 'qrcode.react'
-import { classifyUserAgent, uaBadgeTone } from '@/utils/userAgentClassifier'
+import { classifyUserAgent, uaBadgeTone, type UserAgentClass } from '@/utils/userAgentClassifier'
 
 const ANALYZER_KEYS = ['temporal', 'geo', 'asn', 'profile', 'device', 'hwid'] as const
 
@@ -114,6 +119,12 @@ interface HwidDevice {
   user_agent: string | null
   created_at: string | null
   updated_at: string | null
+  // Проставлено — устройство отвязали, но запись оставили: по ней видно,
+  // что на этом HWID уже сидел другой аккаунт
+  removed_at: string | null
+  // Класс UA с бэкенда: те же правила, что у детектора, плюс regex из настроек.
+  // Старый бэкенд поля не отдаёт — тогда считаем по локальному списку.
+  ua_class?: UserAgentClass | null
 }
 
 interface Violation {
@@ -192,12 +203,10 @@ function gbToBytes(gb: string): number | null {
   return Math.round(val * 1024 * 1024 * 1024)
 }
 
+/** Срок в поле datetime-local — на часах зоны панели, а не браузера. */
 function formatDateForInput(dateStr: string | null): string {
   if (!dateStr) return ''
-  const d = new Date(dateStr)
-  // Format as YYYY-MM-DDTHH:mm for datetime-local input
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return toZonedInputValue(parseApiDate(dateStr))
 }
 
 interface TrafficStats {
@@ -213,7 +222,16 @@ interface TrafficStats {
   }[]
 }
 
-type TrafficPeriod = 'current' | 'lifetime' | 'today' | 'week' | 'month' | '3month' | '6month' | 'year' | 'nodes'
+interface HourlyTraffic {
+  hours: number
+  retention_hours: number
+  total_bytes: number
+  peak_bytes: number
+  nodes: { node_uuid: string; node_name: string }[]
+  points: { bucket: string; total_bytes: number; by_node: Record<string, number> }[]
+}
+
+type TrafficPeriod = 'current' | 'lifetime' | '24h' | 'today' | 'week' | 'month' | '3month' | '6month' | 'year' | 'nodes'
 
 // API period keys (sent to backend)
 const API_PERIODS: TrafficPeriod[] = ['today', 'week', 'month', '3month', '6month', 'year']
@@ -278,6 +296,102 @@ function CollapsibleSection({
   )
 }
 
+// ── Почасовой трафик за сутки ─────────────────────────────────
+/**
+ * График «по часам за последние 24 часа». Источник — локальные дельты
+ * синка (user_node_traffic_history): панель по юзеру хранит только
+ * суточные суммы, внутридневную разбивку взять больше неоткуда.
+ * Шаг данных — интервал синка, поэтому час всегда собран из нескольких
+ * замеров; часы без трафика бэкенд отдаёт нулями.
+ */
+function HourlyTrafficChart({ userUuid }: { userUuid: string }) {
+  const { t } = useTranslation()
+  const { formatBytes } = useFormatters()
+
+  const { data, isLoading } = useQuery<HourlyTraffic>({
+    queryKey: ['user-traffic-hourly', userUuid],
+    queryFn: async () => {
+      const response = await client.get(`/users/${userUuid}/traffic-hourly`, { params: { hours: 24 } })
+      return response.data
+    },
+    enabled: !!userUuid,
+    staleTime: 60_000,
+  })
+
+  const nodes = data?.nodes ?? []
+  // Одна нода — рисуем общий итог: серия на ноду тут только мусорит легенду
+  const stacked = nodes.length > 1
+
+  const chartData = useMemo(
+    () =>
+      (data?.points ?? []).map((p) => {
+        const row: Record<string, string | number> = {
+          label: `${toZonedInputValue(parseApiDate(p.bucket)).slice(11, 13)}:00`,
+          raw: p.bucket,
+          total: p.total_bytes,
+        }
+        if (stacked) {
+          for (const node of nodes) row[node.node_uuid] = p.by_node[node.node_uuid] ?? 0
+        }
+        return row
+      }),
+    [data, nodes, stacked]
+  )
+
+  const series = useMemo<ChartSeries[]>(
+    () =>
+      stacked
+        ? nodes.map((n) => ({ key: n.node_uuid, name: n.node_name }))
+        : [{ key: 'total', name: t('userDetail.traffic.hourly.series') }],
+    [nodes, stacked, t]
+  )
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center py-10">
+        <RefreshCw className="h-5 w-5 text-primary-500 animate-spin" />
+      </div>
+    )
+  }
+
+  if (!data || data.total_bytes === 0) {
+    return (
+      <div className="text-center py-6 text-dark-300 text-sm">
+        {t('userDetail.traffic.hourly.empty')}
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-2 gap-3">
+        <div className="bg-[var(--glass-bg)] rounded-lg p-3 text-center">
+          <p className="text-base font-bold text-white">{formatBytes(data.total_bytes)}</p>
+          <p className="text-[11px] text-dark-200">{t('userDetail.traffic.hourly.total')}</p>
+        </div>
+        <div className="bg-[var(--glass-bg)] rounded-lg p-3 text-center">
+          <p className="text-base font-bold text-white">{formatBytes(data.peak_bytes)}</p>
+          <p className="text-[11px] text-dark-200">{t('userDetail.traffic.hourly.peak')}</p>
+        </div>
+      </div>
+      <InteractiveChart
+        data={chartData}
+        xKey="label"
+        rawKey="raw"
+        series={series}
+        stacked={stacked}
+        maxSeries={6}
+        height={220}
+        defaultType="bar"
+        yFormatter={formatBytes}
+        tooltipFormatter={(value: number, name: string) => [formatBytes(value), name]}
+        exportName={`user-traffic-hourly-${userUuid}`}
+      />
+      <p className="text-[11px] text-dark-300">{t('userDetail.traffic.hourly.hint')}</p>
+    </div>
+  )
+}
+
 function TrafficBlock({ user, trafficPercent }: { user: UserDetailData; trafficPercent: number }) {
   const { t } = useTranslation()
   const { formatBytes } = useFormatters()
@@ -287,6 +401,7 @@ function TrafficBlock({ user, trafficPercent }: { user: UserDetailData; trafficP
   const TRAFFIC_PERIODS: { key: TrafficPeriod; label: string }[] = [
     { key: 'current', label: t('userDetail.traffic.periods.current') },
     { key: 'lifetime', label: t('userDetail.traffic.periods.lifetime') },
+    { key: '24h', label: t('userDetail.traffic.periods.24h') },
     { key: 'today', label: t('userDetail.traffic.periods.today') },
     { key: 'week', label: t('userDetail.traffic.periods.week') },
     { key: 'month', label: t('userDetail.traffic.periods.month') },
@@ -316,7 +431,9 @@ function TrafficBlock({ user, trafficPercent }: { user: UserDetailData; trafficP
       const response = await client.get(`/users/${user.uuid}/traffic-stats`, { params })
       return response.data
     },
-    enabled: !!user.uuid && (period !== 'current' && period !== 'lifetime'),
+    // Панельные периоды: у «current»/«lifetime» и почасового графика
+    // своих данных из этого эндпоинта нет — незачем дёргать панель
+    enabled: !!user.uuid && apiPeriod !== null,
     staleTime: 30_000,
   })
 
@@ -371,7 +488,10 @@ function TrafficBlock({ user, trafficPercent }: { user: UserDetailData; trafficP
           ))}
         </div>
 
-        {period === 'nodes' ? (
+        {period === '24h' ? (
+          /* Почасовой график по локальным дельтам синка */
+          <HourlyTrafficChart userUuid={user.uuid} />
+        ) : period === 'nodes' ? (
           /* Per-node breakdown */
           <div className="space-y-3">
             {/* Node period sub-filter */}
@@ -542,11 +662,13 @@ const DEVICES_PER_PAGE = 4
 function PaginatedDeviceList({
   devices,
   onDeleteDevice,
-  onDeleteAll
+  onDeleteAll,
+  deleteAllLabel,
 }: {
   devices: HwidDevice[]
   onDeleteDevice?: (deviceId: string) => void
   onDeleteAll?: () => void
+  deleteAllLabel?: string
 }) {
   const { t } = useTranslation()
   const { formatDate } = useFormatters()
@@ -609,7 +731,7 @@ function PaginatedDeviceList({
                   </div>
                 )}
                 {device.user_agent && (() => {
-                  const cls = classifyUserAgent(device.user_agent)
+                  const cls = device.ua_class ?? classifyUserAgent(device.user_agent)
                   const tone = uaBadgeTone(cls)
                   const badgeText = {
                     link_in_ua: t('userDetail.devices.uaBadge.linkInUa'),
@@ -651,6 +773,14 @@ function PaginatedDeviceList({
                     </span>
                   </div>
                 )}
+                {device.removed_at && (
+                  <div className="flex justify-between">
+                    <span className="text-dark-300">{t('userDetail.devices.removedAt')}</span>
+                    <span className="text-amber-300">
+                      {formatDate(device.removed_at)}
+                    </span>
+                  </div>
+                )}
               </div>
               {device.hwid && (
                 <p className="text-[10px] text-dark-400 font-mono mt-2 truncate" title={device.hwid}>
@@ -672,7 +802,7 @@ function PaginatedDeviceList({
             className="text-xs"
           >
             <Trash2 className="h-3.5 w-3.5 mr-1.5" />
-            {t('userDetail.devices.deleteAll', 'Удалить все устройства')}
+            {deleteAllLabel ?? t('userDetail.devices.deleteAll', 'Удалить все устройства')}
           </Button>
         </div>
       )}
@@ -712,30 +842,11 @@ function PaginatedDeviceList({
 /**
  * User audit history — shows admin actions on this user.
  */
-interface AuditItem {
-  id: number
-  action: string
-  admin_username: string
-  created_at: string | null
-  details: string | null
-}
-
 function UserHistory({ uuid }: { uuid: string }) {
   const { t } = useTranslation()
-  const { formatDate } = useFormatters()
   const [isOpen, setIsOpen] = useState(false)
-
-  const { data, isLoading } = useQuery<{ items: AuditItem[] }>({
-    queryKey: ['user-history', uuid],
-    queryFn: async () => {
-      const response = await client.get(`/audit/resource/users/${uuid}`, { params: { limit: 20 } })
-      return response.data
-    },
-    enabled: !!uuid && isOpen,
-    staleTime: 30000,
-  })
-
-  const items = data?.items ?? []
+  const canView = useHasPermission('audit', 'view')
+  if (!canView) return null
 
   return (
     <CollapsibleSection
@@ -743,44 +854,9 @@ function UserHistory({ uuid }: { uuid: string }) {
       icon={Clock}
       defaultOpen={false}
       onOpenChange={setIsOpen}
-      badge={items.length > 0 ? <Badge variant="secondary" className="ml-1">{items.length}</Badge> : undefined}
       animationDelay="0.25s"
     >
-          {isLoading ? (
-            <div className="space-y-2">
-              {[1, 2, 3].map((i) => <Skeleton key={i} className="h-8 w-full" />)}
-            </div>
-          ) : items.length === 0 ? (
-            <div className="text-center py-4 text-dark-300 text-sm">
-              {t('common.noData')}
-            </div>
-          ) : (
-            <div className="relative pl-6 space-y-4">
-              <div className="absolute left-[9px] top-2 bottom-2 w-px bg-[var(--glass-bg-hover)]" />
-              {items.map((item) => {
-                const rawAction = item.action ?? ''
-                const dot = rawAction.indexOf('.')
-                const action = dot > 0 ? rawAction.slice(dot + 1) : rawAction || 'unknown'
-                return (
-                  <div key={item.id} className="relative">
-                    <div className="absolute -left-6 top-1 w-[7px] h-[7px] rounded-full bg-primary-400 ring-2 ring-dark-800" />
-                    <div className="flex items-baseline gap-2 flex-wrap">
-                      <span className="text-sm font-medium text-white">{item.admin_username}</span>
-                      <Badge variant="outline" className="text-xs bg-[var(--glass-bg)] border-[var(--glass-border)]">
-                        {action}
-                      </Badge>
-                      <span className="text-xs text-muted-foreground">
-                        {item.created_at ? formatDate(item.created_at) : ''}
-                      </span>
-                    </div>
-                    {item.details && (
-                      <p className="text-xs text-dark-300 mt-0.5 truncate max-w-md">{item.details}</p>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          )}
+      <AuditHistory resource="users" resourceId={uuid} enabled={isOpen} />
     </CollapsibleSection>
   )
 }
@@ -793,6 +869,8 @@ interface IpHistoryItem {
   country: string
   city: string
   asn_org: string
+  /** Инбаунд последнего подключения с этого адреса; пусто у старых агентов. */
+  inbound_tag?: string
   connections: number
   last_seen: string | null
 }
@@ -889,9 +967,19 @@ function IpHistoryCard({ userUuid }: { userUuid: string }) {
                       item.ip
                     )}
                   </button>
-                  {item.asn_org && (
-                    <span className="text-[10px] text-dark-300 truncate">{item.asn_org}</span>
-                  )}
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {item.asn_org && (
+                      <span className="text-[10px] text-dark-300 truncate">{item.asn_org}</span>
+                    )}
+                    {item.inbound_tag && (
+                      <span
+                        className="text-[9px] px-1.5 py-0.5 rounded bg-primary-500/15 text-primary-300 shrink-0"
+                        title={t('userDetail.ips.inboundHint')}
+                      >
+                        {item.inbound_tag}
+                      </span>
+                    )}
+                  </div>
                   {/* Mobile-only city */}
                   {(item.city || item.country) && (
                     <span className="text-[10px] text-dark-300 sm:hidden">
@@ -1452,6 +1540,9 @@ export default function UserDetail() {
   const qrRef = useRef<HTMLDivElement>(null)
   const canEdit = useHasPermission('users', 'edit')
   const canDelete = useHasPermission('users', 'delete')
+  const canThrottle = useHasPermission('violations', 'resolve')
+  const [throttleOpen, setThrottleOpen] = useState(false)
+  const [liftThrottleConfirm, setLiftThrottleConfirm] = useState(false)
   const role = usePermissionStore((s) => s.role)
   const isSuperadmin = role === 'superadmin'
   const [isEditing, setIsEditing] = useState(searchParams.get('edit') === '1' && canEdit)
@@ -1518,6 +1609,25 @@ export default function UserDetail() {
     },
   })
 
+  // Ограничение скорости — та же мера, что на странице «Блокировки», но из карточки
+  const { data: activeThrottle } = useActiveThrottle(uuid, canThrottle)
+  const liftThrottleMutation = useMutation({
+    mutationFn: () => client.delete(`/violations/throttle/${uuid}`),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['throttles'] })
+      queryClient.invalidateQueries({ queryKey: ['violations'] })
+      toast.success(
+        res?.data?.squads_restored
+          ? t('violations.throttles.toast.liftedWithSquad')
+          : t('violations.throttles.toast.lifted'),
+      )
+      setLiftThrottleConfirm(false)
+    },
+    onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      toast.error(err.response?.data?.detail || err.message || t('common.error'))
+    },
+  })
+
   // Fetch user data
   const { data: user, isLoading, error } = useQuery<UserDetailData>({
     queryKey: ['user', uuid],
@@ -1572,11 +1682,25 @@ export default function UserDetail() {
     enabled: !!uuid,
   })
 
+  // Устройства, которые с аккаунта уже отвязали. Держим отдельным списком:
+  // подмешивать их к текущим нельзя — админ перестанет понимать, что у юзера
+  // на руках сейчас, а что осталось только следом в истории.
+  const [devicesTab, setDevicesTab] = useState<'active' | 'removed'>('active')
+  const { data: removedDevices } = useQuery<HwidDevice[]>({
+    queryKey: ['user-hwid-devices-removed', uuid],
+    queryFn: async () => {
+      const response = await client.get(`/users/${uuid}/hwid-devices`, { params: { removed: true } })
+      return response.data
+    },
+    enabled: !!uuid,
+  })
+
   // Sync HWID devices from API
   const syncHwidMutation = useMutation({
     mutationFn: async () => { await client.post(`/users/${uuid}/sync-hwid-devices`) },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['user-hwid-devices', uuid] })
+      queryClient.invalidateQueries({ queryKey: ['user-hwid-devices-removed', uuid] })
       toast.success(t('userDetail.toasts.hwidSynced'))
     },
     onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
@@ -1592,6 +1716,7 @@ export default function UserDetail() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['user-hwid-devices', uuid] })
+      queryClient.invalidateQueries({ queryKey: ['user-hwid-devices-removed', uuid] })
       queryClient.invalidateQueries({ queryKey: ['user', uuid] })
       toast.success(t('userDetail.toasts.deviceDeleted', 'HWID устройство удалено'))
       setDeviceToDelete(null)
@@ -1609,9 +1734,34 @@ export default function UserDetail() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['user-hwid-devices', uuid] })
+      queryClient.invalidateQueries({ queryKey: ['user-hwid-devices-removed', uuid] })
       queryClient.invalidateQueries({ queryKey: ['user', uuid] })
       toast.success(t('userDetail.toasts.allDevicesDeleted', 'Все HWID устройства удалены'))
       setShowDeleteAllDevices(false)
+    },
+    onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
+      toast.error(err.response?.data?.detail || err.message || t('userDetail.toasts.deleteError'))
+    },
+  })
+
+  // Стереть отвязанные устройства из истории: по ним детектор связывает
+  // аккаунты дальше, и нарушения приходят, даже когда с клиентом разобрались.
+  // hwid = null — все отвязанные разом.
+  const [removedToPurge, setRemovedToPurge] = useState<string | null>(null)
+  const [showPurgeRemoved, setShowPurgeRemoved] = useState(false)
+  const purgeRemovedMutation = useMutation({
+    mutationFn: async (hwid: string | null) => {
+      const response = await client.delete(`/users/${uuid}/hwid-devices/removed`, {
+        params: hwid ? { hwid } : undefined,
+      })
+      return response.data as { deleted: number }
+    },
+    onSuccess: (data, hwid) => {
+      queryClient.invalidateQueries({ queryKey: ['user-hwid-devices-removed', uuid] })
+      toast.success(t('userDetail.toasts.removedDevicesPurged', { count: data.deleted }))
+      setRemovedToPurge(null)
+      setShowPurgeRemoved(false)
+      if (!hwid) setDevicesTab('active')
     },
     onError: (err: Error & { response?: { data?: { detail?: string } } }) => {
       toast.error(err.response?.data?.detail || err.message || t('userDetail.toasts.deleteError'))
@@ -1769,8 +1919,8 @@ export default function UserDetail() {
 
     // Expire at
     if (editForm.expire_at) {
-      const newExpire = new Date(editForm.expire_at).toISOString()
-      if (user && newExpire !== user.expire_at) {
+      const newExpire = fromZonedInputValue(editForm.expire_at)?.toISOString() ?? null
+      if (user && newExpire && newExpire !== user.expire_at) {
         updateData.expire_at = newExpire
       }
     } else if (user?.expire_at) {
@@ -1974,6 +2124,12 @@ export default function UserDetail() {
                     <span className={cn('h-1.5 w-1.5 rounded-full mr-1.5', statusBadge.dotColor)} />
                     {statusBadge.label}
                   </Badge>
+                  {activeThrottle && (
+                    <Badge variant="outline" className="flex-shrink-0 gap-1 border-amber-500/40 text-amber-300">
+                      <Gauge className="h-3 w-3" />
+                      {t('userDetail.throttleActive', { rate: activeThrottle.rate_kbit })}
+                    </Badge>
+                  )}
                   {user.tag && (
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-primary-500/10 text-primary-300 border border-primary-500/20">{user.tag}</span>
                   )}
@@ -2046,6 +2202,30 @@ export default function UserDetail() {
                       <RefreshCw className={cn('h-4 w-4 mr-1.5', resetTrafficMutation.isPending && 'animate-spin')} />
                       {t('userDetail.actions.resetTraffic')}
                     </Button>
+                  )}
+                  {canThrottle && (
+                    activeThrottle ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setLiftThrottleConfirm(true)}
+                        disabled={liftThrottleMutation.isPending}
+                        className="text-amber-400 hover:text-amber-300"
+                      >
+                        <Gauge className="h-4 w-4 mr-1.5" />
+                        {t('userDetail.actions.liftThrottle')}
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setThrottleOpen(true)}
+                        className="text-amber-400 hover:text-amber-300"
+                      >
+                        <Gauge className="h-4 w-4 mr-1.5" />
+                        {t('userDetail.actions.throttle')}
+                      </Button>
+                    )
                   )}
                   {canDelete && (
                     <Button
@@ -2247,7 +2427,7 @@ export default function UserDetail() {
 
                   {/* Expire date */}
                   <div className="space-y-2">
-                    <Label>{t('userDetail.fields.expireDate')}</Label>
+                    <Label>{t('userDetail.fields.expireDate')} ({timeZoneLabel()})</Label>
                     <div className="flex flex-wrap gap-1">
                       {[
                         { label: '7d', days: 7 },
@@ -2267,9 +2447,7 @@ export default function UserDetail() {
                             const d = days > 0
                               ? new Date(now.getTime() + days * 86400000)
                               : new Date(now.setFullYear(2099))
-                            const local = new Date(d.getTime() - d.getTimezoneOffset() * 60000)
-                              .toISOString().slice(0, 16)
-                            setEditForm({ ...editForm, expire_at: local })
+                            setEditForm({ ...editForm, expire_at: toZonedInputValue(d) })
                           }}
                         >
                           {label === '2099' ? t('userDetail.indefinite') : `+${label}`}
@@ -2600,11 +2778,45 @@ export default function UserDetail() {
             }
             animationDelay="0.15s"
           >
-            {hwidDevices && hwidDevices.length > 0 ? (
+            {removedDevices && removedDevices.length > 0 && (
+              <div className="flex items-center gap-1 mb-3 p-1 bg-[var(--glass-bg)]/40 rounded-lg w-fit">
+                {(['active', 'removed'] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setDevicesTab(tab)}
+                    className={cn(
+                      'px-3 py-1.5 rounded-md text-xs font-medium transition-colors',
+                      devicesTab === tab
+                        ? 'bg-primary-500/20 text-primary-200'
+                        : 'text-dark-300 hover:text-dark-100'
+                    )}
+                  >
+                    {tab === 'active'
+                      ? t('userDetail.devices.tabActive')
+                      : `${t('userDetail.devices.tabRemoved')} (${removedDevices.length})`}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {devicesTab === 'removed' && removedDevices && removedDevices.length > 0 ? (
+              <>
+                <p className="text-xs text-amber-300/80 mb-3">
+                  {t('userDetail.devices.removedHint')}
+                </p>
+                <PaginatedDeviceList
+                  devices={removedDevices || []}
+                  onDeleteDevice={canEdit ? setRemovedToPurge : undefined}
+                  onDeleteAll={canEdit ? () => setShowPurgeRemoved(true) : undefined}
+                  deleteAllLabel={t('userDetail.devices.purgeRemoved')}
+                />
+              </>
+            ) : hwidDevices && hwidDevices.length > 0 ? (
               <PaginatedDeviceList
                 devices={hwidDevices}
-                onDeleteDevice={setDeviceToDelete}
-                onDeleteAll={() => setShowDeleteAllDevices(true)}
+                onDeleteDevice={canEdit ? setDeviceToDelete : undefined}
+                onDeleteAll={canEdit ? () => setShowDeleteAllDevices(true) : undefined}
               />
             ) : (
               <div className="text-center py-6 text-dark-300 text-sm">
@@ -2915,6 +3127,17 @@ export default function UserDetail() {
         onConfirm={() => { resetTrafficMutation.mutate(); setResetTrafficConfirm(false) }}
       />
 
+      {/* Урезать / снять ограничение скорости */}
+      <ThrottleDialog open={throttleOpen} onOpenChange={setThrottleOpen} userUuid={user.uuid} />
+      <ConfirmDialog
+        open={liftThrottleConfirm}
+        onOpenChange={(o) => { if (!o) setLiftThrottleConfirm(false) }}
+        title={t('violations.throttles.liftTitle')}
+        description={t('violations.throttles.liftDesc')}
+        confirmLabel={t('violations.throttles.lift')}
+        onConfirm={() => liftThrottleMutation.mutate()}
+      />
+
       {/* Reassign user to another admin */}
       <Dialog open={showReassignDialog} onOpenChange={setShowReassignDialog}>
         <DialogContent>
@@ -2991,6 +3214,28 @@ export default function UserDetail() {
         confirmLabel={t('userDetail.devices.deleteAllConfirm.confirm', 'Удалить все')}
         variant="destructive"
         onConfirm={() => deleteAllDevicesMutation.mutate()}
+      />
+
+      {/* Delete one removed HWID device from history */}
+      <ConfirmDialog
+        open={!!removedToPurge}
+        onOpenChange={(open) => !open && setRemovedToPurge(null)}
+        title={t('userDetail.devices.purgeConfirm.title')}
+        description={t('userDetail.devices.purgeConfirm.description')}
+        confirmLabel={t('userDetail.devices.purgeConfirm.confirm')}
+        variant="destructive"
+        onConfirm={() => removedToPurge && purgeRemovedMutation.mutate(removedToPurge)}
+      />
+
+      {/* Clear all removed HWID devices */}
+      <ConfirmDialog
+        open={showPurgeRemoved}
+        onOpenChange={setShowPurgeRemoved}
+        title={t('userDetail.devices.purgeAllConfirm.title')}
+        description={t('userDetail.devices.purgeAllConfirm.description')}
+        confirmLabel={t('userDetail.devices.purgeAllConfirm.confirm')}
+        variant="destructive"
+        onConfirm={() => purgeRemovedMutation.mutate(null)}
       />
 
       {/* QR Code Dialog */}

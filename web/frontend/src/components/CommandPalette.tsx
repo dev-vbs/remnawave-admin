@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { useQuery } from '@tanstack/react-query'
 import {
   LayoutDashboard,
+  MessageSquare,
   Users,
   Server,
   Globe,
@@ -37,6 +38,45 @@ import client from '@/api/client'
 interface CommandPaletteProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+}
+
+interface UserResult {
+  uuid: string
+  short_uuid: string | null
+  username: string | null
+  email: string | null
+  telegram_id: number | null
+  description: string | null
+  status: string
+}
+
+/**
+ * Строка, по которой cmdk фильтрует результат уже на клиенте.
+ *
+ * Сервер ищет по username, email, UUID, short UUID, Telegram ID и описанию
+ * (см. get_users_paginated). Если сюда не положить те же поля, найденный
+ * сервером пользователь молча исчезнет из выдачи: поиск по Telegram ID
+ * возвращал совпадение, а список показывал «ничего не найдено».
+ */
+function userSearchValue(user: UserResult): string {
+  return [
+    'user',
+    user.uuid,
+    user.short_uuid,
+    user.username,
+    user.email,
+    user.telegram_id,
+    user.description,
+  ]
+    .filter(Boolean)
+    .join(' ')
+}
+
+/** Подсказка, по какому полю пользователь опознаётся, кроме имени. */
+function userMatchHint(user: UserResult): string | null {
+  if (user.telegram_id) return `TG ${user.telegram_id}`
+  if (user.email && user.username) return user.email
+  return null
 }
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
@@ -74,7 +114,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
       const { data } = await client.get('/users', {
         params: { search: debouncedSearch, page: 1, per_page: 5 },
       })
-      return data.items as { uuid: string; username: string | null; email: string | null; status: string }[]
+      return data.items as UserResult[]
     },
     enabled: open && debouncedSearch.length >= 2,
     staleTime: 10_000,
@@ -96,12 +136,19 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             {userResults.map((user) => (
               <CommandItem
                 key={user.uuid}
-                value={`user-${user.username || user.email || user.uuid}`}
+                value={userSearchValue(user)}
                 onSelect={() => runCommand(() => navigate(`/users/${user.uuid}`))}
               >
                 <Users className="mr-2 h-4 w-4" />
-                <span>{user.username || user.email || user.uuid.slice(0, 8)}</span>
-                <span className="ml-auto text-xs text-dark-300">{user.status}</span>
+                <span className="truncate">
+                  {user.username || user.email || user.uuid.slice(0, 8)}
+                </span>
+                {userMatchHint(user) && (
+                  <span className="ml-2 text-xs text-dark-300 truncate">
+                    {userMatchHint(user)}
+                  </span>
+                )}
+                <span className="ml-auto pl-2 text-xs text-dark-300">{user.status}</span>
               </CommandItem>
             ))}
           </CommandGroup>
@@ -117,6 +164,27 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             {t('nav.dashboard')}
           </CommandItem>
           <CommandItem
+            value="support обращения поддержка тикеты"
+            onSelect={() => runCommand(() => navigate('/support'))}
+          >
+            <MessageSquare className="mr-2 h-4 w-4" />
+            {t('nav.bedolaga.support')}
+          </CommandItem>
+          <CommandItem
+            value="support waiting ждут нас очередь просрочены"
+            onSelect={() => runCommand(() => navigate('/support?queue=wait_us'))}
+          >
+            <MessageSquare className="mr-2 h-4 w-4" />
+            {t('commandPalette.supportWaiting')}
+          </CommandItem>
+          <CommandItem
+            value="support mine мои обращения"
+            onSelect={() => runCommand(() => navigate('/support?queue=mine'))}
+          >
+            <MessageSquare className="mr-2 h-4 w-4" />
+            {t('commandPalette.supportMine')}
+          </CommandItem>
+          <CommandItem
             value="users пользователи"
             onSelect={() => runCommand(() => navigate('/users'))}
           >
@@ -125,21 +193,21 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           </CommandItem>
           <CommandItem
             value="nodes ноды серверы"
-            onSelect={() => runCommand(() => navigate('/nodes'))}
+            onSelect={() => runCommand(() => navigate('/servers?tab=nodes'))}
           >
             <Server className="mr-2 h-4 w-4" />
             {t('nav.nodes')}
           </CommandItem>
           <CommandItem
             value="fleet флот"
-            onSelect={() => runCommand(() => navigate('/fleet'))}
+            onSelect={() => runCommand(() => navigate('/servers'))}
           >
             <Ship className="mr-2 h-4 w-4" />
             {t('nav.fleet')}
           </CommandItem>
           <CommandItem
             value="hosts хосты"
-            onSelect={() => runCommand(() => navigate('/hosts'))}
+            onSelect={() => runCommand(() => navigate('/resources?tab=hosts'))}
           >
             <Globe className="mr-2 h-4 w-4" />
             {t('nav.hosts')}

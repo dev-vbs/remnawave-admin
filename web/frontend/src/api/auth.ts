@@ -102,6 +102,8 @@ export interface AdminInfo {
   password_is_generated: boolean
   totp_enabled: boolean
   unrestricted_user_access: boolean
+  // Видит не всех юзеров — разделы Bedolaga закрыты
+  user_scope_restricted?: boolean
   permissions: PermissionEntry[]
 }
 
@@ -121,6 +123,7 @@ export interface SetupStatus {
 
 export interface AuthMethods {
   telegram: boolean
+  telegram_webapp: boolean
   password: boolean
   totp_required: boolean
 }
@@ -137,7 +140,13 @@ function getErrorMessage(error: unknown): string {
   if (axios.isAxiosError(error)) {
     const axiosError = error as AxiosError<ApiError>
     if (axiosError.response?.data?.detail) {
-      return axiosError.response.data.detail
+      const d = axiosError.response.data.detail as unknown
+      // detail может прийти объектом {detail, code} — не показываем [object Object]
+      if (typeof d === 'string') return d
+      if (typeof d === 'object' && d !== null) {
+        const nested = (d as { detail?: unknown }).detail
+        if (typeof nested === 'string') return nested
+      }
     }
     if (axiosError.response?.status === 401) {
       return 'Authentication failed. Please try again.'
@@ -167,7 +176,7 @@ export const authApi = {
       const response = await client.get<AuthMethods>('/auth/methods')
       return response.data
     } catch {
-      return { telegram: true, password: true, totp_required: false }
+      return { telegram: true, telegram_webapp: true, password: true, totp_required: false }
     }
   },
 
@@ -202,6 +211,20 @@ export const authApi = {
   telegramLogin: async (data: TelegramUser): Promise<LoginResponse> => {
     try {
       const response = await client.post<LoginResponse>('/auth/telegram', data)
+      return response.data
+    } catch (error) {
+      throw new Error(getErrorMessage(error))
+    }
+  },
+
+  /**
+   * Login with Telegram Mini App initData (auto-login inside Telegram)
+   */
+  telegramWebAppLogin: async (initData: string): Promise<LoginResponse> => {
+    try {
+      const response = await client.post<LoginResponse>('/auth/telegram/webapp', {
+        init_data: initData,
+      })
       return response.data
     } catch (error) {
       throw new Error(getErrorMessage(error))
@@ -347,8 +370,13 @@ export const authApi = {
   deleteOauthLink: async (id: number): Promise<void> => {
     await client.delete(`/auth/oauth/links/${id}`)
   },
-  setOauthProvider: async (provider: string, clientId: string, clientSecret: string): Promise<void> => {
-    await client.put(`/auth/oauth/providers/${provider}`, { client_id: clientId, client_secret: clientSecret })
+  setOauthProvider: async (
+    provider: string, clientId: string, clientSecret: string,
+    extra?: { issuer?: string; display_name?: string },
+  ): Promise<void> => {
+    await client.put(`/auth/oauth/providers/${provider}`, {
+      client_id: clientId, client_secret: clientSecret, ...(extra || {}),
+    })
   },
   deleteOauthProvider: async (provider: string): Promise<void> => {
     await client.delete(`/auth/oauth/providers/${provider}`)

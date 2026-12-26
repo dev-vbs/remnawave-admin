@@ -54,6 +54,11 @@ class TestMatchRoute:
         result = _match_route("POST", "/api/v2/users/bulk/delete")
         assert result == ("users", "bulk_delete", "delete")
 
+    def test_bulk_reset_traffic_action_uses_underscore(self):
+        # Перевод лежит под bulk_reset_traffic — с дефисом его не найти
+        result = _match_route("POST", "/api/v2/users/bulk/reset-traffic")
+        assert result == ("users", "bulk_reset_traffic", "reset-traffic")
+
     # Nodes
     def test_create_node(self):
         assert _match_route("POST", "/api/v2/nodes") == ("nodes", "create", None)
@@ -130,14 +135,19 @@ class TestExtractToken:
         request.headers = {"authorization": "bearer lower-case-token"}
         assert _extract_token(request) == "lower-case-token"
 
+    # cookies задаём явно: у MagicMock любой атрибут «существует», и
+    # request.cookies.get() вернул бы мок вместо None — токен нашёлся бы
+    # там, где его нет.
     def test_no_auth_header(self):
         request = MagicMock()
         request.headers = {"other": "value"}
+        request.cookies = {}
         assert _extract_token(request) is None
 
     def test_non_bearer_scheme(self):
         request = MagicMock()
         request.headers = {"authorization": "Basic abc123"}
+        request.cookies = {}
         assert _extract_token(request) is None
 
 

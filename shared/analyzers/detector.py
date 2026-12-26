@@ -22,6 +22,7 @@ from shared.database import DatabaseService
 from shared.geoip import GeoIPService, IPMetadata, get_geoip_service
 from shared.analyzers.temporal import TemporalAnalyzer
 from shared.analyzers.geo import GeoAnalyzer
+from shared.analyzers import networks
 from shared.analyzers.asn import ASNAnalyzer
 from shared.analyzers.profile import UserProfileAnalyzer
 from shared.analyzers.device import DeviceFingerprintAnalyzer
@@ -30,6 +31,10 @@ from shared.analyzers.user_agent import UserAgentAnalyzer
 
 
 # Веса факторов (module-level for access from _validate_weights)
+# Со скольких разных провайдеров одновременные подключения перестают
+# объясняться одним человеком на мобильной сети (см. mass_sharing в check_user)
+_MASS_SHARING_MIN_ASNS = 3
+
 WEIGHTS = {
     'temporal': 0.20,      # Временной паттерн (было 0.25)
     'geo': 0.20,           # География (было 0.25)
@@ -94,6 +99,9 @@ class IntelligentViolationDetector:
         # Per-user SRH кэш: {user_uuid: (fetched_at, records)}
         self._srh_cache: Dict[str, tuple] = {}
         self._srh_cache_ttl_seconds = 300  # 5 минут
+        # Достройка профилей идёт в фоне; держим ссылку, чтобы за одним разом
+        # работала ровно одна задача, а не стопка недоделанных
+        self._baseline_bg_task: Optional[asyncio.Task] = None
     
     async def check_user(
         self,
@@ -107,6 +115,7 @@ class IntelligentViolationDetector:
         prefetched_baseline: Optional[Dict[str, Any]] = None,
         prefetched_shared_hwids: Optional[List[Dict[str, Any]]] = None,
         prefetched_srh_records: Optional[List[Dict[str, Any]]] = None,
+        prefetched_ua_review: Optional[Dict[str, Any]] = None,
     ) -> Optional[ViolationScore]:
         """
         Проверить пользователя на нарушения.
@@ -131,7 +140,10 @@ class IntelligentViolationDetector:
             return None
 
         try:
-            user_device_count = prefetched_device_count if prefetched_device_count is not None else await self.db.get_user_devices_count(user_uuid)
+            # Лимит устройств из панели: 0 — безлимит. Анализаторам нужна база не
+            # меньше 1, а превышению лимита (относительный порог шеринга) — настоящий
+            device_limit = prefetched_device_count if prefetched_device_count is not None else await self.db.get_user_devices_count(user_uuid)
+            user_device_count = max(1, device_limit)
 
             if prefetched_active_connections is not None:
                 active_connections = prefetched_active_connections
@@ -181,14 +193,25 @@ class IntelligentViolationDetector:
                 except Exception as geo_err:
                     logger.warning("Failed pre-fetching GeoIP data for %d IPs: %s", len(all_ips_for_geo), geo_err)
 
-            # Determine if user is on a mobile carrier (for CGNAT buffer)
-            _has_mobile = any(
-                ip_metadata_cache.get(str(c.ip_address), None) and
-                getattr(ip_metadata_cache[str(c.ip_address)], 'connection_type', '') in ('mobile', 'mobile_isp')
+            # Мобильный оператор — повод дать буфер на CGNAT. Определяем по
+            # имени организации, а не по connection_type: GeoIP-провайдер
+            # почти всегда зовёт мобильные сети «residential», и буфер,
+            # написанный ровно против этого случая, не включался никогда.
+            active_ip_meta = {
+                str(c.ip_address): ip_metadata_cache.get(str(c.ip_address))
                 for c in active_connections
-            ) if ip_metadata_cache else False
+            } if ip_metadata_cache else {}
+            _has_mobile = networks.has_mobile_network(active_ip_meta)
 
-            temporal_score = self.temporal_analyzer.analyze(active_connections, connection_history, user_device_count, is_mobile=_has_mobile)
+            # Адреса одного операторского пула — это один источник, а не
+            # толпа: CGNAT раздаёт клиенту разные адреса на каждое соединение.
+            # Пороги считаем по источникам, число адресов остаётся в тексте.
+            source_of = networks.source_map(active_ip_meta.keys(), active_ip_meta)
+
+            temporal_score = self.temporal_analyzer.analyze(
+                active_connections, connection_history, user_device_count,
+                is_mobile=_has_mobile, source_of=source_of, device_limit=device_limit,
+            )
 
             # Анализируем геолокацию (используем общий кэш)
             geo_score = await self.geo_analyzer.analyze(active_connections, connection_history, ip_metadata_cache)
@@ -243,7 +266,14 @@ class IntelligentViolationDetector:
                         ua_blacklist_extra = config_service.get("violation_ua_blacklist_extra", []) or []
                         self.user_agent_analyzer.set_extra_patterns(ua_whitelist_extra, ua_blacklist_extra)
                         max_age = int(config_service.get("violation_ua_max_age_days", 0) or 0)
-                        ua_score = self.user_agent_analyzer.analyze(srh_records, max_age_days=max_age)
+                        review = prefetched_ua_review
+                        if review is None:
+                            review = (await self._load_ua_reviews([user_uuid])).get(user_uuid, {})
+                        ua_score = self.user_agent_analyzer.analyze(
+                            srh_records, max_age_days=max_age,
+                            reviewed_until=review.get("reviewed_until"),
+                            accepted=review.get("accepted"),
+                        )
                 except Exception as ua_err:
                     logger.warning("UserAgent analysis failed for %s: %s", user_uuid, ua_err)
 
@@ -380,7 +410,18 @@ class IntelligentViolationDetector:
             # temporal НЕ считаем «сильным сигналом» для bypass, если это мобильный / один ASN /
             # переключение сетей: CGNAT там штатно даёт пачку одновременных IP (temporal может
             # дойти до 100 при >5 IP), но это не явный шаринг. geo/hwid/ua остаются сильными всегда.
-            _temporal_suppressed = is_network_switch or _has_mobile or (is_same_asn and asn_ratio >= 0.8)
+            # Мобильная сеть и переключение сетей объясняют пару лишних адресов
+            # одного человека, но не толпу из разных операторов: при явном
+            # массовом шаринге (порог temporal уже включает CGNAT-буфер) от трёх
+            # и более провайдеров эти объяснения temporal-сигнал не гасят. Иначе
+            # один мобильный адрес среди шестнадцати сетей обнулял нарушение целиком.
+            distinct_asns = {
+                getattr(m, "asn", None) for m in active_ip_meta.values() if m is not None
+            } - {None}
+            mass_sharing = temporal_score.strong_sharing and len(distinct_asns) >= _MASS_SHARING_MIN_ASNS
+            _temporal_suppressed = not mass_sharing and (
+                is_network_switch or _has_mobile or (is_same_asn and asn_ratio >= 0.8)
+            )
             _strongest_signal = max(
                 geo_score.score, hwid_score.score, ua_score.score,
                 (0.0 if _temporal_suppressed else temporal_score.score),
@@ -400,7 +441,7 @@ class IntelligentViolationDetector:
             # Иначе мобильные юзеры, чей connection_type GeoIP не распознал как mobile,
             # ловят ложное нарушение (temporal 80 → floor 70), перебивающее ASN/consistency-снижения.
             # Реальный шаринг через одного провайдера всё равно ловится subnet-/HWID-проверками.
-            floor_suppressed = is_network_switch or _has_mobile or (is_same_asn and asn_ratio >= 0.8)
+            floor_suppressed = _temporal_suppressed
             if not floor_suppressed:
                 if temporal_score.score >= 80.0 and temporal_score.simultaneous_connections_count > 1:
                     raw_score = max(raw_score, 70.0)
@@ -429,32 +470,59 @@ class IntelligentViolationDetector:
 
             # --- Проверка экстремального абьюза (жёсткая блокировка) ---
             extreme_abuse_reasons = []
+            # Какие правила сработали — машинными кодами (VIOLATION_SIGNALS)
+            signals: List[str] = []
             hb_ips = config_service.get("violations_hard_block_ips", 50)
             hb_sim = config_service.get("violations_hard_block_simultaneous", 20)
             hb_dev = config_service.get("violations_hard_block_devices", 80)
             hb_hwid = config_service.get("violations_hard_block_hwid_matches", 10)
 
-            # 1) Аномально много уникальных IP
-            if hb_ips > 0 and len(current_ips) >= hb_ips:
+            # 1) Аномально много источников. Считаем по ним, а не по адресам:
+            # полсотни адресов мобильного пула — это по-прежнему один человек,
+            # и жёстко блокировать его не за что.
+            current_sources = {source_of.get(ip, ip) for ip in current_ips}
+            if hb_ips > 0 and len(current_sources) >= hb_ips:
+                signals.append("sharing.sources")
                 extreme_abuse_reasons.append(
-                    f"Экстремальное количество IP: {len(current_ips)} уникальных адресов (порог: {hb_ips})"
+                    f"Экстремальное количество источников: {len(current_sources)}"
+                    f" ({len(current_ips)} адресов, порог: {hb_ips})"
                 )
 
             # 2) Много одновременных активных подключений
             sim_count = getattr(temporal_score, 'simultaneous_connections_count', 0)
             if hb_sim > 0 and sim_count >= hb_sim:
+                signals.append("sharing.simultaneous")
                 extreme_abuse_reasons.append(
                     f"Экстремальное количество одновременных подключений: {sim_count} (порог: {hb_sim})"
                 )
 
+            # 2б) Шаринг сверх лимита устройств: источников больше лимита юзера
+            # больше чем на N, и они вышли за порог с буферами на смену сети и
+            # CGNAT. Абсолютный порог выше одинаков для лимита 1 и 10, этот —
+            # нет. Безлимитных (лимит 0) не касается: превышения у них не бывает.
+            try:
+                hb_excess = int(config_service.get("violations_hard_block_simultaneous_excess", 0) or 0)
+            except (TypeError, ValueError):
+                hb_excess = 0
+            sim_excess = getattr(temporal_score, 'simultaneous_excess', None)
+            if (hb_excess > 0 and sim_excess is not None and sim_excess > hb_excess
+                    and getattr(temporal_score, 'effective_excess', 0) > 0):
+                signals.append("sharing.excess")
+                extreme_abuse_reasons.append(
+                    f"Шаринг сверх лимита устройств: {sim_count} источников при лимите "
+                    f"{temporal_score.device_limit} (превышение на {sim_excess}, порог: {hb_excess})"
+                )
+
             # 3) Много устройств по fingerprint
             if hb_dev > 0 and hasattr(device_score, 'unique_fingerprints_count') and device_score.unique_fingerprints_count >= hb_dev:
+                signals.append("sharing.devices")
                 extreme_abuse_reasons.append(
                     f"Экстремальное количество устройств: {device_score.unique_fingerprints_count} fingerprints (порог: {hb_dev})"
                 )
 
             # 4) Много одинаковых устройств по HWID
             if hb_hwid > 0 and hasattr(hwid_score, 'shared_hwids_count') and hwid_score.shared_hwids_count >= hb_hwid:
+                signals.append("hwid.matches")
                 extreme_abuse_reasons.append(
                     f"Массовый HWID абьюз: {hwid_score.shared_hwids_count} совпадающих HWID (порог: {hb_hwid})"
                 )
@@ -467,8 +535,50 @@ class IntelligentViolationDetector:
             hb_hwid_accounts = config_service.get("violations_hard_block_hwid_accounts", 5)
             hwid_accounts = getattr(hwid_score, 'max_accounts_per_hwid', 1)
             if hb_hwid_accounts > 0 and hwid_accounts >= hb_hwid_accounts:
+                signals.append("hwid.accounts")
                 extreme_abuse_reasons.append(
                     f"Массовый кросс-аккаунт: {hwid_accounts} аккаунтов на одном HWID (порог: {hb_hwid_accounts})"
+                )
+
+            # 6) Несколько РАЗНЫХ аккаунтов с живым триалом на одном устройстве.
+            # Проверка №5 меряет аккаунты любого типа и на «двое платящих делят планшет»
+            # даёт такой же сигнал, как на реальный абуз, поэтому её порог приходится
+            # держать высоким. Живые триалы — сигнал однозначный: апгрейд «пробная
+            # истекла → куплена платная» сюда не попадает (истёкшая не активна), два
+            # платящих человека тоже. Порог берётся из настройки анализатора, чтобы
+            # не заводить третье место с той же семантикой.
+            max_active_trials = config_service.get("violations_hwid_max_active_trials", 1)
+            try:
+                max_active_trials = int(max_active_trials)
+            except (TypeError, ValueError):
+                max_active_trials = 1
+            hwid_active_trials = getattr(hwid_score, 'max_active_trials_per_hwid', 0)
+            if max_active_trials > 0 and hwid_active_trials > max_active_trials:
+                signals.append("trial_abuse.active_trials")
+                # Текст дословно повторяет причину HwidCrossAccountAnalyzer — причины
+                # дедуплицируются по строке, так что в уведомление уйдёт одна запись.
+                extreme_abuse_reasons.append(
+                    f"Абуз пробных подписок: {hwid_active_trials} аккаунтов "
+                    f"с активным триалом на одном устройстве (порог: {max_active_trials})"
+                )
+
+            # 7) Повторный триал с одного устройства. Проверки 5 и 6 считают
+            # аккаунты, а аккаунт схлопывается по telegram_id — привязал свой же
+            # телеграм ко второй подписке, и для них абуза нет. Эта считает сами
+            # пробные подписки на железе и потому таким приёмом не обходится.
+            max_trial_subs = config_service.get("violations_hwid_max_trial_subs", 1)
+            try:
+                max_trial_subs = int(max_trial_subs)
+            except (TypeError, ValueError):
+                max_trial_subs = 1
+            hwid_trial_subs = getattr(hwid_score, 'max_trial_subs_per_hwid', 0)
+            if max_trial_subs > 0 and hwid_trial_subs > max_trial_subs:
+                signals.append("trial_abuse.repeated_trial")
+                # Текст дословно повторяет причину HwidCrossAccountAnalyzer —
+                # причины дедуплицируются по строке.
+                extreme_abuse_reasons.append(
+                    f"Повторный триал на одном устройстве: {hwid_trial_subs} пробных "
+                    f"подписок одного аккаунта на одном HWID (порог: {max_trial_subs})"
                 )
 
             if extreme_abuse_reasons:
@@ -524,7 +634,8 @@ class IntelligentViolationDetector:
                 },
                 recommended_action=recommended_action,
                 confidence=confidence,
-                reasons=all_reasons
+                reasons=all_reasons,
+                signals=signals,
             )
             
         except Exception as e:
@@ -536,6 +647,19 @@ class IntelligentViolationDetector:
             )
             return None
     
+    async def _load_ua_reviews(self, user_uuids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Улики User-Agent, которые оператор уже разобрал (см. UserAgentAnalyzer.analyze).
+
+        Сбой здесь не должен глушить сам анализ: без отметок о разборе
+        детектор просто работает как раньше.
+        """
+        try:
+            state = await self.db.batch_get_ua_review_state(user_uuids)
+        except Exception as e:
+            logger.debug("UA review state fetch failed: %s", e)
+            return {}
+        return state if isinstance(state, dict) else {}
+
     async def _fetch_srh_records(self, user_uuid: str) -> Optional[List[Dict[str, Any]]]:
         """
         Получить Subscription Request History для юзера.
@@ -573,7 +697,14 @@ class IntelligentViolationDetector:
         # 2. Fallback — Panel API (первый запуск до полного sync)
         try:
             from shared.api_client import api_client
-            result = await api_client.get_user_subscription_request_history(user_uuid)
+            from shared.data_access import panel_uses_numeric_ids, resolve_panel_user_id
+            panel_key = await resolve_panel_user_id(user_uuid)
+            if panel_key == user_uuid and panel_uses_numeric_ids():
+                # v3 знает юзеров по числовому id; раз резолв не дал его —
+                # юзера в панели больше нет, и запрос по uuid вернёт 400.
+                self._srh_cache[user_uuid] = (now, [])
+                return None
+            result = await api_client.get_user_subscription_request_history(panel_key)
         except Exception as e:
             logger.debug("Failed to fetch SRH for user %s: %s", user_uuid, e)
             return None
@@ -884,8 +1015,14 @@ class IntelligentViolationDetector:
         user_uuids: List[str],
         window_minutes: int = 60,
         excluded_analyzers_map: Optional[Dict[str, Optional[List[str]]]] = None,
+        live_connections: Optional[Dict[str, List[ActiveConnection]]] = None,
     ) -> Dict[str, Optional['ViolationScore']]:
-        """Batch violation check: prefetch all data, then analyze per-user in memory."""
+        """Batch violation check: prefetch all data, then analyze per-user in memory.
+
+        ``live_connections`` — живые соединения из карты активности коллектора,
+        по последней активности. Без них берутся строки базы, а там старт не
+        обновляется, и сидящие часами в одно окно одновременности не попадают.
+        """
         if not self.db.is_connected or not user_uuids:
             return {}
 
@@ -893,9 +1030,13 @@ class IntelligentViolationDetector:
         if not config_service.get("violations_enabled", True):
             return {}
 
+        async def _given(value):
+            return value
+
         device_counts, active_conns_map, histories_30d, baselines, shared_hwids_map = await asyncio.gather(
             self.db.batch_get_user_devices_counts(user_uuids),
-            self.db.batch_get_active_connections(user_uuids, max_age_minutes=5),
+            _given({}) if live_connections is not None
+            else self.db.batch_get_active_connections(user_uuids, max_age_minutes=5),
             self.db.batch_get_connection_histories(user_uuids, days=30, limit_per_user=200),
             self.db.batch_get_user_baselines(user_uuids, max_age_seconds=self.profile_analyzer._BASELINE_CACHE_TTL),
             self.db.batch_get_shared_hwids(user_uuids),
@@ -903,11 +1044,13 @@ class IntelligentViolationDetector:
 
         ua_enabled = config_service.get("violations_analyzer_user_agent", True)
         srh_map: Dict[str, List[Dict[str, Any]]] = {}
+        ua_reviews: Dict[str, Dict[str, Any]] = {}
         if ua_enabled:
             srh_map = await self.db.batch_get_srh_records(user_uuids, limit_per_user=100)
+            ua_reviews = await self._load_ua_reviews(user_uuids)
 
         # Convert raw active_conns rows to ActiveConnection dataclasses
-        active_connections_map: Dict[str, List[ActiveConnection]] = {}
+        active_connections_map: Dict[str, List[ActiveConnection]] = dict(live_connections or {})
         for uid, rows in active_conns_map.items():
             active_connections_map[uid] = [
                 ActiveConnection(
@@ -946,6 +1089,7 @@ class IntelligentViolationDetector:
                     prefetched_baseline=baselines.get(uid),
                     prefetched_shared_hwids=shared_hwids_map.get(uid, []),
                     prefetched_srh_records=srh_normalized.get(uid),
+                    prefetched_ua_review=ua_reviews.get(uid, {}),
                 )
                 results[uid] = result
                 if uid not in baselines and histories_30d.get(uid):
@@ -955,16 +1099,30 @@ class IntelligentViolationDetector:
                 results[uid] = None
 
         # Fire-and-forget: build baselines for users without one (non-blocking)
-        if needs_baseline_build:
-            async def _build_baselines_bg():
-                for uid in needs_baseline_build[:50]:
+        #
+        # Замыкание удерживает всё, что видит, поэтому в фон уходят только
+        # истории тех пятидесяти, кого реально достраиваем. Раньше задача
+        # захватывала histories_30d целиком — подключения за 30 дней по всему
+        # батчу, — и держала их до конца работы. Ссылка на задачу тоже
+        # сохраняется: без неё каждый цикл заводил новую поверх незавершённых,
+        # и на установке с десятками тысяч онлайна память росла до потолка за
+        # пару часов после рестарта.
+        if needs_baseline_build and (self._baseline_bg_task is None or self._baseline_bg_task.done()):
+            build_ids = list(needs_baseline_build[:50])
+            build_histories = {uid: histories_30d.get(uid) for uid in build_ids}
+
+            async def _build_baselines_bg(ids: List[str], histories: Dict[str, Any]):
+                for uid in ids:
                     try:
                         await self.profile_analyzer.build_baseline(
-                            uid, days=30, connection_history=histories_30d.get(uid)
+                            uid, days=30, connection_history=histories.get(uid)
                         )
                     except Exception:
                         pass
-            asyncio.create_task(_build_baselines_bg())
+
+            self._baseline_bg_task = asyncio.create_task(
+                _build_baselines_bg(build_ids, build_histories)
+            )
 
         return results
 

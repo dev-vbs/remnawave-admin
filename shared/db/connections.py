@@ -3,15 +3,29 @@ Connections mixin — user connections, partitioning, torrent events.
 """
 import asyncio
 import json
-import re
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-import asyncpg
-
+from shared import timefmt
 from shared.logger import logger
-from shared.db_schema import USER_CONNECTIONS_TABLE, VIOLATIONS_TABLE, USERS_TABLE, NODES_TABLE
-from shared.db_query import select_sql, insert_sql, update_sql, delete_sql
+from shared.db_schema import (
+    IP_METADATA_TABLE, NODES_TABLE, USER_CONNECTIONS_TABLE, USERS_TABLE, VIOLATIONS_TABLE,
+)
+from shared.db_query import select_sql, insert_sql, update_sql
+
+# Запас на странице под HOT-апдейты активных соединений (миграция 0105)
+CONNECTIONS_FILLFACTOR = 90
+
+# Торрент-нарушение узнаётся по первой причине. В ней всегда есть счётчики,
+# поэтому сравнение по префиксу: точное не совпадало ни разу.
+_TORRENT_REASON_MATCH = (
+    "EXISTS (SELECT 1 FROM unnest(reasons) AS r WHERE r LIKE 'Torrent traffic detected%')"
+)
+
+
+def _uuid_list(uuids: Optional[list]) -> Optional[list]:
+    """Список uuid строками для ``$n::uuid[]``; None — без фильтра."""
+    return None if uuids is None else [str(u) for u in uuids]
 
 
 class ConnectionsMixin:
@@ -20,16 +34,21 @@ class ConnectionsMixin:
     async def get_user_connection_history(
         self, user_uuid: str, days: int = 30, limit: int = 200,
     ) -> List[Dict[str, Any]]:
-        """История подключений юзера (сессии) — для таймлайна."""
+        """История подключений юзера (сессии) — для таймлайна.
+
+        Страна и тип сети берутся из ip_metadata: детектор кладёт туда каждый
+        адрес, и без них в ленте не понять, какой из пяти адресов казахстанский.
+        """
         if not self.is_connected:
             return []
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""SELECT uc.id, uc.ip_address, uc.node_uuid::text AS node_uuid,
                            uc.connected_at, uc.disconnected_at, uc.device_info,
-                           n.name AS node_name
+                           n.name AS node_name, im.country_code, im.connection_type
                     FROM {USER_CONNECTIONS_TABLE} uc
                     LEFT JOIN {NODES_TABLE} n ON n.uuid = uc.node_uuid
+                    LEFT JOIN {IP_METADATA_TABLE} im ON im.ip_address = uc.ip_address
                     WHERE uc.user_uuid = $1::uuid
                       AND uc.connected_at >= NOW() - INTERVAL '1 day' * $2
                     ORDER BY uc.connected_at DESC
@@ -47,6 +66,49 @@ class ConnectionsMixin:
                     d["device_info"] = json.loads(d["device_info"])
                 except (ValueError, TypeError):
                     d["device_info"] = None
+            out.append(d)
+        return out
+
+    async def get_user_address_summary(
+        self, user_uuid: str, start: datetime, end: datetime, limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """Адреса юзера за окно: страна, тип сети, первое и последнее появление,
+        число подключений и узлы — сводка для карточки нарушения вместо ленты.
+
+        Сессия попадает в окно, если пересекается с ним. Нижняя граница по
+        connected_at сдвинута на сутки: длинные сессии не теряются, а прошлые
+        партиции не читаются.
+        """
+        if not self.is_connected:
+            return []
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                f"""SELECT uc.ip_address AS ip,
+                           MIN(uc.connected_at) AS first_seen,
+                           MAX(COALESCE(uc.disconnected_at, NOW())) AS last_seen,
+                           COUNT(*) AS connections,
+                           ARRAY_REMOVE(ARRAY_AGG(DISTINCT n.name), NULL) AS nodes,
+                           MAX(im.country_code) AS country_code, MAX(im.city) AS city,
+                           MAX(im.connection_type) AS connection_type, MAX(im.asn_org) AS asn_org
+                    FROM {USER_CONNECTIONS_TABLE} uc
+                    LEFT JOIN {NODES_TABLE} n ON n.uuid = uc.node_uuid
+                    LEFT JOIN {IP_METADATA_TABLE} im ON im.ip_address = uc.ip_address
+                    WHERE uc.user_uuid = $1::uuid
+                      AND uc.connected_at >= $2::timestamptz - INTERVAL '1 day'
+                      AND uc.connected_at <= $3
+                      AND COALESCE(uc.disconnected_at, NOW()) >= $2
+                    GROUP BY uc.ip_address
+                    ORDER BY COUNT(*) DESC, MIN(uc.connected_at)
+                    LIMIT $4""",
+                user_uuid, start, end, limit,
+            )
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            for k in ("first_seen", "last_seen"):
+                if d.get(k) is not None:
+                    d[k] = d[k].isoformat()
+            d["nodes"] = list(d.get("nodes") or [])
             out.append(d)
         return out
 
@@ -206,6 +268,8 @@ class ConnectionsMixin:
                     ca = None
             connected_ats.append(ca or datetime.utcnow())
 
+        batch_nodes = sorted({n.lower() for n in node_uuids if n}) or None
+
         async with self.acquire() as conn:
             async with conn.transaction():
                 # Detect ip_address column type (INET vs VARCHAR) — cache once
@@ -218,27 +282,49 @@ class ConnectionsMixin:
 
                 ip_cast = "::inet" if self._ip_col_is_inet else ""
 
+                # Сравнивать ip_address НАПРЯМУЮ, без ::text с обеих сторон.
+                # Совместимость INET/VARCHAR держит ip_cast на стороне значения
+                # (см. 75af1947) — приведение колонки к тексту поверх него уже
+                # ничего не чинит, а на INET-инстансах мешает: ip_address
+                # выпадает из Index Cond частичного индекса
+                # (user_uuid, ip_address) WHERE disconnected_at IS NULL
+                # в Filter, и строки юзера читаются все. На VARCHAR приведение
+                # безвредно — там оно no-op и планировщик его снимает сам.
+
                 # 1a. Update existing active connections (match by user_uuid + ip_address)
                 # Two-step approach: partitioned tables require partition key in
                 # unique index, so ON CONFLICT (user_uuid, ip_address) alone won't
                 # work. Instead: UPDATE existing rows first, then INSERT truly new.
+                #
+                # connected_at здесь НЕ трогается: это ключ партиционирования.
+                # Сдвиг времени на существующей строке заставлял Postgres
+                # физически переносить её в другую партицию (DELETE + INSERT
+                # вместо HOT), а параллельный батч с другой ноды падал на
+                # «tuple to be locked was already moved to another partition»
+                # и терялся целиком. Время начала соединения фиксируется при
+                # вставке — сдвигать его у активной строки и незачем.
+                #
+                # Строка переписывается только когда реально сменились нода или
+                # device_info: без этого каждый цикл синка давал апдейт на каждое
+                # активное соединение — 94 % всей записи в таблицу.
                 update_result = await conn.execute(
                     f"""
                     UPDATE {USER_CONNECTIONS_TABLE} uc
-                    SET connected_at = GREATEST(uc.connected_at, batch.ca),
-                        node_uuid = COALESCE(batch.n, uc.node_uuid),
+                    SET node_uuid = COALESCE(batch.n, uc.node_uuid),
                         device_info = COALESCE(batch.d, uc.device_info)
                     FROM (
                         SELECT u::uuid AS uid, u_ip{ip_cast} AS ip,
-                               n::uuid AS n, d::jsonb AS d, COALESCE(t, NOW()) AS ca
-                        FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::timestamptz[])
-                            AS t(u, u_ip, n, d, t)
+                               n::uuid AS n, d::jsonb AS d
+                        FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[])
+                            AS t(u, u_ip, n, d)
                     ) batch
                     WHERE uc.user_uuid = batch.uid
-                      AND uc.ip_address::text = batch.ip::text
+                      AND uc.ip_address = batch.ip
                       AND uc.disconnected_at IS NULL
+                      AND (uc.node_uuid IS DISTINCT FROM COALESCE(batch.n, uc.node_uuid)
+                           OR uc.device_info IS DISTINCT FROM COALESCE(batch.d, uc.device_info))
                     """,
-                    user_uuids, ip_addresses, node_uuids, device_infos, connected_ats,
+                    user_uuids, ip_addresses, node_uuids, device_infos,
                 )
                 updated = int(update_result.split()[-1]) if update_result else 0
 
@@ -252,7 +338,7 @@ class ConnectionsMixin:
                     WHERE NOT EXISTS (
                         SELECT 1 FROM {USER_CONNECTIONS_TABLE} uc
                         WHERE uc.user_uuid = u::uuid
-                          AND uc.ip_address::text = u_ip::text
+                          AND uc.ip_address = u_ip{ip_cast}
                           AND uc.disconnected_at IS NULL
                     )
                     """,
@@ -263,20 +349,30 @@ class ConnectionsMixin:
 
                 # 2. Close stale connections — IPs not in this batch, older than threshold
                 # Cast ip_address to text for comparison (works with both INET and VARCHAR)
+                # Закрываются адреса пользователя, которых в батче этой ноды
+                # нет. Раньше условие «адрес не равен адресу из батча»
+                # проверялось против каждой пары батча — у пользователя с
+                # двумя адресами в одном батче закрывались оба, и строки
+                # флапали каждые две минуты. Нода в условии — чтобы батч одной
+                # ноды не закрывал адрес, живой на другой.
                 close_result = await conn.execute(
                     f"""
-                    UPDATE {USER_CONNECTIONS_TABLE} uc
-                    SET disconnected_at = NOW()
-                    FROM (
+                    WITH batch AS (
                         SELECT DISTINCT u::uuid AS uid, i{ip_cast} AS ip
                         FROM UNNEST($1::text[], $2::text[]) AS t(u, i)
-                    ) batch
-                    WHERE uc.user_uuid = batch.uid
-                      AND uc.ip_address::text != batch.ip::text
+                    )
+                    UPDATE {USER_CONNECTIONS_TABLE} uc
+                    SET disconnected_at = NOW()
+                    WHERE uc.user_uuid IN (SELECT uid FROM batch)
                       AND uc.disconnected_at IS NULL
                       AND uc.connected_at < NOW() - make_interval(mins => $3)
+                      AND ($4::text[] IS NULL OR uc.node_uuid::text = ANY($4::text[]))
+                      AND NOT EXISTS (
+                          SELECT 1 FROM batch b
+                          WHERE b.uid = uc.user_uuid AND b.ip = uc.ip_address
+                      )
                     """,
-                    user_uuids, ip_addresses, stale_threshold_minutes,
+                    user_uuids, ip_addresses, stale_threshold_minutes, batch_nodes,
                 )
                 closed = int(close_result.split()[-1]) if close_result else 0
 
@@ -633,10 +729,14 @@ class ConnectionsMixin:
                         "SELECT 1 FROM pg_class WHERE relname = $1", part_name
                     )
                     if not exists:
+                        # fillfactor: активные соединения переписываются каждый
+                        # цикл синка, без запаса на странице ни один такой апдейт
+                        # не HOT и дописывает все индексы (миграция 0105)
                         await conn.execute(f"""
                             CREATE TABLE {part_name}
                             PARTITION OF {USER_CONNECTIONS_TABLE}
                             FOR VALUES FROM ('{from_date}') TO ('{to_date}')
+                            WITH (fillfactor = {CONNECTIONS_FILLFACTOR})
                         """)
                         created += 1
                         logger.info("Created partition %s (%s to %s)", part_name, from_date, to_date)
@@ -657,6 +757,7 @@ class ConnectionsMixin:
         inbound_tag: str = "",
         outbound_tag: str = "TORRENT",
         detected_at=None,
+        detected_by: str = "xray_routing",
     ):
         """Save a raw torrent event to the torrent_events table."""
         if not self.is_connected:
@@ -667,12 +768,12 @@ class ConnectionsMixin:
                     """
                     INSERT INTO torrent_events (
                         user_uuid, node_uuid, ip_address, destination,
-                        inbound_tag, outbound_tag, detected_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, NOW()))
+                        inbound_tag, outbound_tag, detected_at, detected_by
+                    ) VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, NOW()), $8)
                     RETURNING id
                     """,
                     user_uuid, node_uuid, ip_address, destination,
-                    inbound_tag, outbound_tag, detected_at,
+                    inbound_tag, outbound_tag, detected_at, detected_by,
                 )
         except Exception as e:
             logger.error("save_torrent_event failed: %s", e, exc_info=True)
@@ -700,6 +801,7 @@ class ConnectionsMixin:
             inbound_tags = []
             outbound_tags = []
             detected_ats = []
+            detected_bys = []
 
             for ev in events:
                 user_uuids.append(ev["user_uuid"])
@@ -709,27 +811,134 @@ class ConnectionsMixin:
                 inbound_tags.append(ev.get("inbound_tag", ""))
                 outbound_tags.append(ev.get("outbound_tag", "TORRENT"))
                 detected_ats.append(ev.get("detected_at"))
+                detected_bys.append(ev.get("detected_by") or "xray_routing")
 
             async with self.acquire() as conn:
                 result = await conn.execute(
                     """
                     INSERT INTO torrent_events (
                         user_uuid, node_uuid, ip_address, destination,
-                        inbound_tag, outbound_tag, detected_at
+                        inbound_tag, outbound_tag, detected_at, detected_by
                     )
-                    SELECT u, n, ip, dst, itag, otag, COALESCE(da, NOW())
+                    SELECT u::uuid, n::uuid, ip, dst, itag, otag, COALESCE(da, NOW()), db
                     FROM UNNEST(
                         $1::text[], $2::text[], $3::text[], $4::text[],
-                        $5::text[], $6::text[], $7::timestamptz[]
-                    ) AS t(u, n, ip, dst, itag, otag, da)
+                        $5::text[], $6::text[], $7::timestamptz[], $8::text[]
+                    ) AS t(u, n, ip, dst, itag, otag, da, db)
                     """,
                     user_uuids, node_uuids, ip_addresses, destinations,
-                    inbound_tags, outbound_tags, detected_ats,
+                    inbound_tags, outbound_tags, detected_ats, detected_bys,
                 )
                 return int(result.split()[-1]) if result else 0
         except Exception as e:
             logger.error("batch_save_torrent_events failed: %s", e)
             return 0
+
+    async def count_recent_torrent_events(
+        self, user_uuid: str, minutes: int = 30, since: Optional[datetime] = None,
+    ) -> int:
+        """Сколько торрент-событий набралось у пользователя за окно.
+
+        По этому числу отделяют обмен от шума: у настоящего роя счёт идёт на
+        сотни за минуты, у ложного срабатывания событие ровно одно.
+        ``since`` — когда оператор разобрал прошлое нарушение: события до
+        этого момента уже в нём, повторно их не считаем.
+        """
+        if not self.is_connected:
+            return 0
+        try:
+            async with self.acquire() as conn:
+                value = await conn.fetchval(
+                    "SELECT count(*) FROM torrent_events "
+                    "WHERE user_uuid = $1::uuid "
+                    "AND detected_at > NOW() - make_interval(mins => $2) "
+                    "AND ($3::timestamptz IS NULL OR detected_at > $3)",
+                    user_uuid, minutes, since,
+                )
+            return int(value or 0)
+        except Exception as e:
+            logger.warning("count_recent_torrent_events failed: %s", e)
+            return 0
+
+    async def count_recent_torrent_peers(
+        self, user_uuid: str, minutes: int = 30, since: Optional[datetime] = None,
+        ports: Optional[List[int]] = None,
+    ) -> int:
+        """Со сколькими РАЗНЫМИ адресами шёл обмен за окно.
+
+        Числа событий мало: их набивает и одно долгое соединение. Торрент
+        отличается роем — клиент разговаривает с десятками пиров сразу.
+        Пойманный случай: антивирус, восемь событий и ровно один адрес, —
+        по счётчику событий это нарушение, по числу пиров очевидно нет.
+        ``ports`` — считать только пиров на этих портах (рой игрового лаунчера).
+        """
+        if not self.is_connected:
+            return 0
+        try:
+            async with self.acquire() as conn:
+                value = await conn.fetchval(
+                    "SELECT count(DISTINCT destination) FROM torrent_events "
+                    "WHERE user_uuid = $1::uuid "
+                    "AND detected_at > NOW() - make_interval(mins => $2) "
+                    "AND ($3::timestamptz IS NULL OR detected_at > $3) "
+                    "AND ($4::int[] IS NULL "
+                    "OR substring(destination FROM ':([0-9]+)$')::int = ANY($4::int[]))",
+                    user_uuid, minutes, since, ports,
+                )
+            return int(value or 0)
+        except Exception as e:
+            logger.warning("count_recent_torrent_peers failed: %s", e)
+            return 0
+
+    async def recent_torrent_destinations(
+        self, user_uuid: str, minutes: int = 30, limit: int = 10, since: Optional[datetime] = None,
+    ) -> list:
+        """Адреса, с которыми шёл обмен за окно, — самые частые первыми."""
+        if not self.is_connected:
+            return []
+        try:
+            async with self.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT destination FROM torrent_events "
+                    "WHERE user_uuid = $1::uuid "
+                    "AND detected_at > NOW() - make_interval(mins => $2) "
+                    "AND ($4::timestamptz IS NULL OR detected_at > $4) "
+                    "GROUP BY destination ORDER BY count(*) DESC, destination LIMIT $3",
+                    user_uuid, minutes, limit, since,
+                )
+            return [r["destination"] for r in rows]
+        except Exception as e:
+            logger.warning("recent_torrent_destinations failed: %s", e)
+            return []
+
+    async def shared_torrent_destinations(
+        self, destinations: list, hours: int = 24,
+    ) -> set:
+        """Адреса из списка, за которыми в окне стоял не один пользователь.
+
+        Вердикт nDPI живёт на адресе назначения: за адресом мессенджера или
+        CDN сидит пол-ноды, и один поток сделал бы нарушителями всех, кто
+        туда ходил. Обвинять по такому адресу нельзя — привязка недоказуема.
+        """
+        if not self.is_connected or not destinations:
+            return set()
+        try:
+            async with self.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT destination
+                    FROM torrent_events
+                    WHERE destination = ANY($1::text[])
+                      AND detected_at > NOW() - make_interval(hours => $2)
+                    GROUP BY destination
+                    HAVING count(DISTINCT user_uuid) > 1
+                    """,
+                    list({str(d) for d in destinations if d}), hours,
+                )
+            return {r["destination"] for r in rows}
+        except Exception as e:
+            logger.warning("shared_torrent_destinations failed: %s", e)
+            return set()
 
     async def get_recent_torrent_violation(self, user_uuid: str, minutes: int = 10):
         """Check if a torrent-type violation exists for this user within the last N minutes."""
@@ -741,7 +950,8 @@ class ConnectionsMixin:
                     select_sql(
                         VIOLATIONS_TABLE,
                         "id",
-                        "WHERE user_uuid = $1 AND detected_at > NOW() - make_interval(mins => $2) AND 'Torrent traffic detected' = ANY(reasons)",
+                        "WHERE user_uuid = $1 AND detected_at > NOW() - make_interval(mins => $2) "
+                        f"AND {_TORRENT_REASON_MATCH}",
                     ),
                     user_uuid, minutes,
                 )
@@ -749,8 +959,36 @@ class ConnectionsMixin:
             logger.error("get_recent_torrent_violation failed: %s", e)
             return None
 
-    async def get_torrent_stats(self, days: int = 7) -> dict:
-        """Get torrent event statistics for the given period."""
+    async def last_torrent_review_at(self, user_uuid: str, minutes: int = 30) -> Optional[datetime]:
+        """Когда оператор последний раз разобрал торрент-нарушение клиента внутри окна.
+
+        Без этой отсечки «Аннулировать» не работало: окно за полчаса тут же
+        снова набирало те же события, и через минуты рождалось новое
+        нарушение с уведомлением — по уже разобранному обмену.
+        """
+        if not self.is_connected:
+            return None
+        try:
+            async with self.acquire() as conn:
+                return await conn.fetchval(
+                    select_sql(
+                        VIOLATIONS_TABLE,
+                        "MAX(action_taken_at)",
+                        "WHERE user_uuid = $1 AND action_taken IS NOT NULL "
+                        "AND action_taken_at > NOW() - make_interval(mins => $2) "
+                        f"AND {_TORRENT_REASON_MATCH}",
+                    ),
+                    user_uuid, minutes,
+                )
+        except Exception as e:
+            logger.warning("last_torrent_review_at failed: %s", e)
+            return None
+
+    async def get_torrent_stats(self, days: int = 7, user_uuids: Optional[list] = None) -> dict:
+        """Get torrent event statistics for the given period.
+
+        ``user_uuids`` — видимые админу юзеры; None — без ограничения.
+        """
         if not self.is_connected:
             return {}
         try:
@@ -764,8 +1002,9 @@ class ConnectionsMixin:
                         COUNT(DISTINCT node_uuid) as affected_nodes
                     FROM torrent_events
                     WHERE detected_at > NOW() - make_interval(days => $1)
+                      AND ($2::uuid[] IS NULL OR user_uuid = ANY($2::uuid[]))
                     """,
-                    days,
+                    days, _uuid_list(user_uuids),
                 )
                 top_users = await conn.fetch(
                     f"""
@@ -773,11 +1012,12 @@ class ConnectionsMixin:
                     FROM torrent_events te
                     LEFT JOIN {USERS_TABLE} u ON u.uuid = te.user_uuid
                     WHERE te.detected_at > NOW() - make_interval(days => $1)
+                      AND ($2::uuid[] IS NULL OR te.user_uuid = ANY($2::uuid[]))
                     GROUP BY te.user_uuid, u.username
                     ORDER BY event_count DESC
                     LIMIT 10
                     """,
-                    days,
+                    days, _uuid_list(user_uuids),
                 )
                 return {
                     "total_events": row["total_events"] if row else 0,
@@ -790,23 +1030,25 @@ class ConnectionsMixin:
             logger.error("get_torrent_stats failed: %s", e)
             return {}
 
-    async def get_torrent_timeseries(self, days: int = 7) -> list:
-        """Get torrent event counts grouped by day."""
+    async def get_torrent_timeseries(self, days: int = 7, user_uuids: Optional[list] = None) -> list:
+        """Get torrent event counts grouped by day (сутки — по часам панели)."""
         if not self.is_connected:
             return []
+        z = timefmt.sql_zone()
         try:
             async with self.acquire() as conn:
                 rows = await conn.fetch(
-                    """
-                    SELECT date_trunc('day', detected_at) AS day,
+                    f"""
+                    SELECT (date_trunc('day', detected_at AT TIME ZONE {z}))::date AS day,
                            COUNT(*) AS event_count,
                            COUNT(DISTINCT user_uuid) AS unique_users
                     FROM torrent_events
                     WHERE detected_at > NOW() - make_interval(days => $1)
+                      AND ($2::uuid[] IS NULL OR user_uuid = ANY($2::uuid[]))
                     GROUP BY day
                     ORDER BY day
                     """,
-                    days,
+                    days, _uuid_list(user_uuids),
                 )
                 return [
                     {
@@ -820,7 +1062,9 @@ class ConnectionsMixin:
             logger.error("get_torrent_timeseries failed: %s", e)
             return []
 
-    async def get_torrent_top_destinations(self, days: int = 7, limit: int = 15) -> list:
+    async def get_torrent_top_destinations(
+        self, days: int = 7, limit: int = 15, user_uuids: Optional[list] = None,
+    ) -> list:
         """Get top torrent destinations by event count."""
         if not self.is_connected:
             return []
@@ -832,11 +1076,12 @@ class ConnectionsMixin:
                            COUNT(DISTINCT user_uuid) AS unique_users
                     FROM torrent_events
                     WHERE detected_at > NOW() - make_interval(days => $1)
+                      AND ($3::uuid[] IS NULL OR user_uuid = ANY($3::uuid[]))
                     GROUP BY destination
                     ORDER BY event_count DESC
                     LIMIT $2
                     """,
-                    days, limit,
+                    days, limit, _uuid_list(user_uuids),
                 )
                 return [
                     {

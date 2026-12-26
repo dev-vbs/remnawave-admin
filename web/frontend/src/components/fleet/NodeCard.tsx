@@ -8,12 +8,15 @@ import {
   ArrowUp,
   ArrowDown,
   Terminal,
+  ShieldAlert,
 } from '@/components/brand/icons'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { cn } from '@/lib/utils'
+import { useFormatters } from '@/lib/useFormatters'
+import { PanelNodeChip } from './PanelNodeChip'
 import CircularGauge from './CircularGauge'
 
 // ── Types ────────────────────────────────────────────────────────
@@ -45,6 +48,18 @@ export interface FleetNode {
   download_speed_bps: number
   upload_speed_bps: number
   metrics_updated_at: string | null
+  agent_version?: string | null
+  // Сырые счётчики интерфейса — приходят только от агента 1.3.0+
+  net_rx_bps?: number | null
+  net_rx_pps?: number | null
+  net_rx_drop_ps?: number | null
+  conntrack_count?: number | null
+  conntrack_max?: number | null
+  under_attack?: boolean
+  attack_severity?: string | null
+  // Свой сервер (не нода панели): без Xray, юзеров и трафика — только метрики агента
+  is_external?: boolean
+  description?: string | null
 }
 
 export type NodeStatus = 'online' | 'offline' | 'disabled'
@@ -59,7 +74,7 @@ export function getNodeStatus(node: FleetNode): NodeStatus {
 
 function formatSpeedCompact(bps: number): string {
   if (bps === 0) return '0 B/s'
-  const units = ['B/s', 'K/s', 'M/s', 'G/s']
+  const units = ['B/s', 'K/s', 'M/s', 'G/s', 'T/s']
   let value = bps
   let unitIndex = 0
   while (value >= 1024 && unitIndex < units.length - 1) {
@@ -124,6 +139,7 @@ interface NodeCardProps {
 export default function NodeCard({ node, isExpanded, onToggle, onTerminalConnect, children }: NodeCardProps) {
   const { t } = useTranslation()
   const status = getNodeStatus(node)
+  const { formatTimeAgo } = useFormatters()
 
   const memoryGb = node.memory_total_bytes != null
     ? (node.memory_total_bytes / (1024 * 1024 * 1024)).toFixed(2)
@@ -147,6 +163,13 @@ export default function NodeCard({ node, isExpanded, onToggle, onTerminalConnect
         <div className="flex items-center justify-between mb-1">
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-white font-semibold truncate text-sm">{node.name}</span>
+            {node.is_external ? (
+              <Badge variant="outline" className="shrink-0 h-5 px-1.5 py-0 text-[10px] border-sky-500/40 bg-sky-500/10 text-sky-300">
+                {t('fleet.server.badge')}
+              </Badge>
+            ) : (
+              <PanelNodeChip uuid={node.uuid} />
+            )}
           </div>
           <div className="flex items-center gap-2">
             {onTerminalConnect && status === 'online' && (
@@ -160,11 +183,28 @@ export default function NodeCard({ node, isExpanded, onToggle, onTerminalConnect
                 {t('fleet.terminal.label')}
               </Button>
             )}
+            {node.under_attack && (
+              <Badge
+                variant={node.attack_severity === 'critical' ? 'destructive' : 'warning'}
+                className="text-[10px] gap-1 px-2 py-0.5"
+                title={t('fleet.card.underAttackHint')}
+              >
+                <ShieldAlert className="w-3 h-3" />
+                {t('fleet.card.underAttack')}
+              </Badge>
+            )}
             <StatusBadge status={status} />
           </div>
         </div>
         {/* Address line */}
         <div className="text-dark-400 text-xs font-mono truncate mb-3">{node.address}:{node.port}</div>
+
+        {/* Оффлайн: сколько времени назад нода была в сети */}
+        {status === 'offline' && node.last_seen_at && (
+          <div className="text-xs text-red-300/90 mb-3" title={node.last_seen_at}>
+            {t('fleet.card.lastSeen', { ago: formatTimeAgo(node.last_seen_at) })}
+          </div>
+        )}
 
         {/* Row 2: System specs */}
         <div className="flex items-center gap-3 text-xs text-dark-200 mb-3">
@@ -224,6 +264,18 @@ export default function NodeCard({ node, isExpanded, onToggle, onTerminalConnect
                 <ArrowDown className="w-3 h-3 text-blue-400 shrink-0" />
                 <span className="text-xs font-mono text-white">{formatSpeedCompact(node.download_speed_bps)}</span>
               </div>
+              {/* Пакеты с самого интерфейса: атаку видно здесь, а не в трафике Xray */}
+              {node.net_rx_pps != null && (
+                <div
+                  className="flex items-center gap-1.5"
+                  title={t('fleet.card.packetsHint')}
+                >
+                  <span className="text-[10px] text-dark-400 font-mono shrink-0">pps</span>
+                  <span className="text-xs font-mono text-dark-100">
+                    {node.net_rx_pps.toLocaleString()}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
 

@@ -76,10 +76,12 @@
       "mb": "MB",
       "gb": "GB",
       "tb": "TB",
+      "pb": "PB",
       "kb_short": "K",
       "mb_short": "M",
       "gb_short": "G",
-      "tb_short": "T"
+      "tb_short": "T",
+      "pb_short": "P"
     },
     "speed": {
       "bps": "bps",
@@ -126,10 +128,29 @@
     "previous": "Previous",
     "resetAll": "Reset all",
     "saved": "Saved",
+    "deleted": "Deleted",
     "showAll": "Show all",
-    "status": "Status"
+    "status": "Status",
+    "columns": {
+      "button": "Columns",
+      "title": "Table columns",
+      "reset": "Reset",
+      "hint": "Drag rows to reorder. The choice is stored in this browser.",
+      "drag": "Drag to reorder",
+      "menu": "Column menu: {{column}}",
+      "sortAsc": "Sort ascending",
+      "sortDesc": "Sort descending",
+      "clearSort": "Clear sort",
+      "clearFilter": "Clear filter",
+      "hide": "Hide {{column}} column",
+      "showAll": "Show all columns",
+      "filterBy": "Filter by {{column}}",
+      "filterAny": "Any value"
+    },
+    "prev": "Back"
   },
   "nav": {
+    "servers": "Servers",
     "dashboard": "Dashboard",
     "users": "Users",
     "nodes": "Nodes",
@@ -149,12 +170,11 @@
     "settings": "Settings",
     "administration": "Administration",
     "mailServer": "Mail Server",
-    "resources": "Resources",
+    "resources": "RW Resources",
     "finance": "Finance",
     "reports": "Reports",
     "backups": "Backups",
     "apiKeys": "API & Webhooks",
-    "squads": "Squads",
     "bedolagaGroup": "Bedolaga Bot",
     "bedolaga": {
       "dashboard": "Dashboard",
@@ -165,7 +185,8 @@
       "tickets": "Support",
       "partners": "Partners",
       "activities": "Activities",
-      "settings": "Bot Settings"
+      "settings": "Bot Settings",
+      "support": "Tickets"
     },
     "sections": {
       "overview": "Overview",
@@ -195,7 +216,16 @@
     "logout": "Logout",
     "logoutConfirmTitle": "Log out of the panel?",
     "logoutConfirmDescription": "You'll need to sign in again. Any unsaved changes will be lost.",
-    "toggleCollapse": "Toggle sidebar"
+    "toggleCollapse": "Toggle sidebar",
+    "customize": {
+      "button": "Customize menu",
+      "title": "Menu order",
+      "description": "Drag an entry by the handle on the left — the menu updates instantly.",
+      "hint": "A section header moves together with its entries. The order is stored in this browser.",
+      "drag": "Drag to reorder",
+      "reset": "Reset",
+      "done": "Done"
+    }
   },
   "commandPalette": {
     "placeholder": "Search pages, users, actions...",
@@ -208,7 +238,9 @@
     "settings": "Go to Settings",
     "createUser": "Create user",
     "searchUsers": "Search users",
-    "noResults": "No results found"
+    "noResults": "No results found",
+    "supportWaiting": "Support: waiting on us",
+    "supportMine": "Support: my tickets"
   },
   "appearance": {
     "title": "Appearance",
@@ -241,6 +273,8 @@
     "loginButton": "Log in",
     "forgotPassword": "Forgot password?",
     "loggingIn": "Logging in...",
+    "miniAppLoggingIn": "Signing in via Telegram...",
+    "miniAppFailed": "Telegram auto-login failed",
     "telegram": "Log in with Telegram",
     "password": "Log in with password",
     "passkey": "Sign in with passkey",
@@ -363,6 +397,11 @@
     "collectorOverloaded": "Overloaded",
     "systemStatus": "System status",
     "systemStatusTooltip": "Current status of system components",
+    "panelConfigWarning": {
+      "webhook_disabled": "Webhook is disabled in the panel — events will only arrive with the next sync",
+      "srh_disabled": "Subscription request history is disabled in the panel — device analysis is not at full strength",
+      "user_usage_disabled": "User traffic records are disabled in the panel — per-node stats will stay empty"
+    },
     "statusOnline": "Online",
     "statusOffline": "Offline",
     "statusDegraded": "Degraded",
@@ -480,7 +519,12 @@
     "customize": "Customize",
     "widgets": "Widgets",
     "widgetData": {
-      "upcomingSoon": "Upcoming charges: {{count}}",
+      "thisMonth": "this month",
+      "expense": "Expenses",
+      "income": "Income",
+      "profit": "Profit",
+      "nextPayment": "Next payment",
+      "noPayments": "No payments due in the next {{count}}d",
       "violationsToday": "today",
       "lastBackup": "Last backup",
       "backupFiles": "Files",
@@ -559,6 +603,8 @@
       "anyAdmin": "All admins",
       "externalSquad": "External squad",
       "anyExternalSquad": "All squads",
+      "internalSquad": "Internal squad",
+      "anyInternalSquad": "All internal squads",
       "tag": "Tag",
       "anyTag": "All tags",
       "perPage": "Per page",
@@ -592,7 +638,15 @@
       "activity": "Activity",
       "expires": "Expires",
       "created": "Created",
-      "createdBy": "Created by"
+      "createdBy": "Created by",
+      "tag": "Tag",
+      "telegram": "Telegram",
+      "email": "Email",
+      "externalSquad": "External squad",
+      "internalSquads": "Internal squads",
+      "moreSquads": "{{count}} more",
+      "shortUuid": "Short UUID",
+      "description": "Description"
     },
     "createModal": {
       "title": "Create user",
@@ -709,6 +763,7 @@
     }
   },
   "userDetail": {
+    "throttleActive": "Throttled to {{rate}} kbit/s",
     "strategies": {
       "monthly": "Monthly",
       "monthlyRolling": "Monthly (rolling)",
@@ -815,9 +870,17 @@
       "nodeBreakdown": "Breakdown by nodes",
       "nodeTotal": "Total",
       "noNodeData": "No traffic data by nodes for this period",
+      "hourly": {
+        "series": "Traffic",
+        "total": "Last 24 hours",
+        "peak": "Peak hour",
+        "empty": "No traffic in the last 24 hours",
+        "hint": "Built from sync deltas; resolution equals the sync interval. History is kept for two days."
+      },
       "periods": {
         "current": "Current",
         "lifetime": "Lifetime",
+        "24h": "24 hours",
         "today": "Today",
         "week": "Week",
         "month": "Month",
@@ -841,6 +904,10 @@
       "app": "App",
       "userAgent": "User Agent",
       "added": "Added",
+      "removedAt": "Unlinked",
+      "tabActive": "Current",
+      "tabRemoved": "Removed",
+      "removedHint": "Previously present on this account but were removed. The records are kept so that re-linking the same device to another account stays visible. Once the case is settled, clear them — otherwise they keep raising violations.",
       "uaBadge": {
         "linkInUa": "Double tunnel",
         "botLibrary": "Bot/script",
@@ -850,6 +917,17 @@
         "tooltip": "User-Agent does not match a known VPN client. Inspect this device"
       },
       "deleteAll": "Delete all devices",
+      "purgeRemoved": "Clear removed",
+      "purgeConfirm": {
+        "title": "Delete device from history?",
+        "description": "The record will be gone for good, and the detector will stop linking this account to others through this device. Do it once the case is settled, otherwise the old record keeps raising violations.",
+        "confirm": "Delete"
+      },
+      "purgeAllConfirm": {
+        "title": "Clear removed devices?",
+        "description": "All records of devices removed from this user will be gone for good, and the detector will stop linking accounts through them. Re-linking the same devices to other accounts will no longer be visible either. Active devices are not affected.",
+        "confirm": "Clear"
+      },
       "deleteAllConfirm": {
         "title": "Delete all devices?",
         "description": "All HWID-bound devices for this user will be removed. They will need to re-link on next connect.",
@@ -926,7 +1004,8 @@
         "24h": "24 hours",
         "7d": "Week",
         "30d": "Month"
-      }
+      },
+      "inboundHint": "Inbound used on the latest connection from this address"
     },
     "history": {
       "title": "Change history"
@@ -942,6 +1021,8 @@
       "disable": "Disable",
       "disableUser": "Disable",
       "resetTraffic": "Reset traffic",
+      "throttle": "Throttle speed",
+      "liftThrottle": "Lift throttle",
       "delete": "Delete",
       "deleteUser": "Delete",
       "deleteConfirmTitle": "Delete user?",
@@ -975,6 +1056,7 @@
       "reassigned": "User reassigned",
       "adminUnassigned": "Admin unassigned",
       "allDevicesDeleted": "All devices deleted",
+      "removedDevicesPurged": "Deleted from history: {{count}}",
       "deviceDeleted": "Device deleted"
     },
     "toast": {
@@ -987,7 +1069,116 @@
     },
     "gb": "GB"
   },
+  "servers": {
+    "openInFleet": "Open in Fleet",
+    "openInNodes": "Open the node in the “Panel nodes” tab",
+    "panelNode": "panel node",
+    "title": "Servers",
+    "subtitle": "Machine fleet and panel nodes: server health, scripts, node configuration",
+    "tabs": {
+      "nodes": "Panel nodes"
+    }
+  },
   "nodes": {
+    "filter": {
+      "search": "Name, address, note…",
+      "anyStatus": "Any status",
+      "anyAgent": "Any agent",
+      "reset": "Reset",
+      "nothingFound": "No node matches the filter",
+      "byStatusHint": "Show only nodes with this status"
+    },
+    "table": {
+      "node": "Node",
+      "status": "Status",
+      "agent": "Agent",
+      "users": "Users",
+      "today": "Today",
+      "period": "This period",
+      "speed": "Speed",
+      "xray": "Xray",
+      "since": "In status since"
+    },
+    "since": {
+      "online": "online · {{ago}}",
+      "offline": "offline · {{ago}}",
+      "disabled": "disabled · {{ago}}"
+    },
+    "metrics": {
+      "speed": "Current speed: in / out",
+      "uptime": "Machine uptime",
+      "versions": "Xray and node versions",
+      "uptimeDays": "{{d}}d {{h}}h",
+      "uptimeHours": "{{h}}h {{m}}m",
+      "uptimeMinutes": "{{m}}m"
+    },
+    "restartConfirm": {
+      "title": "Restart the node?",
+      "description": "Node {{name}} will restart Xray: connections of {{count}} online users will drop for a few seconds."
+    },
+    "shaper": {
+      "badge": {
+        "label": "Shaper",
+        "active": "Shaper active: download and upload are capped",
+        "rough": "Shaper active, but download is capped roughly: the interface root holds someone else's discipline",
+        "error": "Shaper not applied — see the shaper dialog",
+        "waiting": "Shaper enabled, waiting for the agent"
+      },
+      "penalties": {
+        "title": "Recent penalties",
+        "unknownUser": "{{ip}}, user not found"
+      },
+      "title": "Client shaper",
+      "description": "A speed cap for every client address on this node. Keeps heavy downloaders in check without touching everyone else.",
+      "enable": "Shaper enabled",
+      "ports": "Inbound ports",
+      "portsHint": "Comma separated. Prefilled from the node profile: clients connect to these ports.",
+      "down": "Download, Mbit/s",
+      "up": "Upload, Mbit/s",
+      "capsHint": "Cap per client address. 0 means no cap.",
+      "penalty": "Penalty mode",
+      "penaltyHint": "Whoever moves more than the threshold within the window gets the penalty speed for a while. Both directions count together.",
+      "penaltyMb": "Threshold, MB",
+      "penaltyWindow": "Window, seconds",
+      "penaltyRate": "Penalty speed, Mbit/s",
+      "penaltyMinutes": "Duration, minutes",
+      "noteCgnat": "Several clients can sit behind one mobile carrier address: they share the cap.",
+      "noteCdn": "Don't enable it on a node behind a CDN: every client arrives from CDN addresses and would share one cap.",
+      "errors": {
+        "portsInvalid": "Ports are numbers from 1 to 65535, comma separated",
+        "portsRequired": "Enter at least one port: without it the node's own connections would be capped too",
+        "ratesInvalid": "Speed must be a non-negative number",
+        "nothingToLimit": "Set a cap or enable the penalty mode",
+        "penaltyInvalid": "Fill in the penalty: threshold from 1 MB, window from 10 seconds, speed from 0.064 Mbit/s, duration from one minute"
+      },
+      "status": {
+        "offline": "The agent is offline. Settings will apply when it connects.",
+        "unsupported": "Agent {{min}} or newer is required, current: {{version}}. If the agent was just updated, the version refreshes with its first report.",
+        "unknownVersion": "unknown",
+        "waiting": "Waiting for the agent…",
+        "off": "The shaper is off.",
+        "active": "Active: download and upload are capped.",
+        "activeRough": "Active, but download is capped roughly, by dropping: the interface root holds someone else's {{kind}}.",
+        "error": "Not applied: {{error}}",
+        "rootInstalled": "fq installed at the interface root, was {{kind}}.",
+        "rootKept": "The root already had {{kind}}, left untouched.",
+        "rootRestored": "The interface root is back to the system default.",
+        "updated": "Changed {{time}} by {{who}}"
+      },
+      "confirm": {
+        "intro": "Enabling changes this on the node:",
+        "itemRoot": "The interface root becomes fq if it holds the system default: download speed can't be held without fq. If you set your own discipline, the agent leaves it alone.",
+        "itemFilters": "Two eBPF programs attach to the interface ingress and egress. They only look at traffic on ports {{ports}}.",
+        "itemCaps": "Every client address gets its own speed cap, and in penalty mode also the penalty speed after the threshold.",
+        "itemRevert": "Turning it off restores everything: the programs are removed, and fq goes away if the agent installed it.",
+        "confirm": "Enable",
+        "back": "Back"
+      },
+      "toast": {
+        "saved": "Shaper settings sent to the agent",
+        "savedOffline": "Saved. The agent will apply them when it connects."
+      }
+    },
     "title": "Nodes",
     "subtitle": "Server management",
     "tabs": {
@@ -1003,6 +1194,7 @@
     "todayTraffic": "Today",
     "totalTraffic": "Total",
     "editNode": {
+      "profileWarning": "Changing the profile or inbounds restarts Xray on the node — user connections drop for a few seconds.",
       "title": "Edit node",
       "description": "Node parameters edit form",
       "name": "Name",
@@ -1054,6 +1246,8 @@
       "node": "Node"
     },
     "stats": {
+      "period": "This period",
+      "periodHint": "Panel traffic counter: resets on day {{day}} of each month",
       "total": "Total",
       "online": "Online",
       "offline": "Offline",
@@ -1070,9 +1264,17 @@
       "offlineSince": "Agent offline · last ping {{ago}}",
       "offlineNever": "Token is issued, but the agent has never connected",
       "missing": "No agent",
-      "missingHint": "Generate a token and install Node Agent on the server"
+      "missingHint": "Generate a token and install Node Agent on the server",
+      "version": "Agent v{{version}}",
+      "versionUnknown": "Agent version unknown (old agent — update it)",
+      "versionLabel": "Agent version",
+      "versionUnknownShort": "unknown",
+      "upToDate": "up to date",
+      "updateAvailable": "Update available: v{{version}}",
+      "updateHint": "Version v{{version}} is available — update the agent on the node (git pull in the agent folder or the “Update agent” fleet script); the version refreshes with the next batch."
     },
     "actions": {
+      "shaper": "Client shaper",
       "restart": "Restart",
       "edit": "Edit",
       "agentToken": "Agent token",
@@ -1119,6 +1321,8 @@
       "error": "Error"
     },
     "fetchUsersIps": {
+      "unknownUser": "User #{{id}} — not in the admin database",
+      "lastSeen": "Last seen {{ago}}",
       "title": "Users IP Addresses",
       "starting": "Starting scan...",
       "scanning": "Scanning nodes...",
@@ -1129,17 +1333,25 @@
       "error": "Failed to start scan"
     },
     "sort": {
+      "saveToPanel": "Save order to the panel",
+      "saveToPanelHint": "This order becomes the node order in the panel — and the location order in client subscriptions",
+      "savedToPanel": "Order saved to the panel",
       "label": "Sort",
       "resetCustom": "Reset order",
       "dragHandle": "Drag to reorder",
       "preset": {
+        "panel": "As in the panel (subscription order)",
         "auto": "Auto (issues first)",
         "name": "Name (A→Z)",
         "users": "Online users (↓)",
         "today": "Today's traffic (↓)",
         "lastSeen": "Last ping (↓)",
         "created": "Created date (↓)",
-        "custom": "Custom order"
+        "custom": "Custom order",
+        "address": "By address",
+        "total": "By total traffic",
+        "xray": "By Xray version",
+        "agent": "By agent status"
       }
     },
     "deferred": {
@@ -1149,6 +1361,31 @@
   "fleet": {
     "title": "Fleet",
     "subtitle": "Server fleet monitoring",
+    "server": {
+      "badge": "Server",
+      "add": "Add server",
+      "title": "Add your own server",
+      "description": "Any server with Docker: the bot, the panel, a database. The agent collects CPU, memory, disk and network; Xray is not required.",
+      "name": "Name",
+      "namePlaceholder": "e.g. panel-01",
+      "address": "Address",
+      "addressHint": "IP or domain for reference in the list only: the agent finds the panel on its own.",
+      "note": "Note",
+      "notePlaceholder": "What runs there, who is responsible",
+      "create": "Create and get the command",
+      "creating": "Creating…",
+      "created": "Server “{{name}}” added. Run this command on it:",
+      "createdToast": "Server “{{name}}” added",
+      "createFailed": "Failed to add the server",
+      "installHint": "The agent runs without Xray: metrics and the command channel only. The server shows up in the list after the first agent report; silent for over five minutes means offline.",
+      "copy": "Copy command",
+      "copied": "Copied",
+      "copyFailed": "Copy failed",
+      "delete": "Remove server",
+      "deleteConfirmTitle": "Remove the server from monitoring?",
+      "deleteConfirmDescription": "“{{name}}” disappears from Fleet and its agent token stops working. Stop the agent container on the server yourself.",
+      "deleted": "Server removed"
+    },
     "avgCpu": "Avg CPU",
     "avgRam": "Avg RAM",
     "throughput": "Throughput",
@@ -1222,7 +1459,11 @@
       "core": "Core",
       "cores": "Cores",
       "network": "Network",
-      "disk": "Disk"
+      "disk": "Disk",
+      "lastSeen": "Last seen {{ago}}",
+      "underAttack": "Under attack",
+      "underAttackHint": "Inbound traffic is far above this node's usual level and does not look legitimate",
+      "packetsHint": "Packets per second on the node's interface — including those that never reach Xray"
     },
     "sort": {
       "label": "Sort",
@@ -1387,8 +1628,6 @@
     }
   },
   "hosts": {
-    "title": "Hosts",
-    "subtitle": "Connection hosts management",
     "totalHosts": "Total",
     "activeHosts": "Active",
     "disabledHosts": "Disabled",
@@ -1509,7 +1748,8 @@
     "tabs": {
       "ip": "IP Blocking",
       "hwid": "HWID Blacklist",
-      "whitelist": "Whitelist"
+      "whitelist": "Whitelist",
+      "throttles": "Throttling"
     }
   },
   "blockedIPs": {
@@ -1536,7 +1776,8 @@
       "addedBy": "Added By",
       "created": "Date",
       "expires": "Expires",
-      "actions": "Actions"
+      "actions": "Actions",
+      "affects": "Affects"
     },
     "durations": {
       "forever": "Forever",
@@ -1566,7 +1807,32 @@
     "deleteDialog": {
       "title": "Remove block",
       "description": "Remove block for {{ip}}?"
-    }
+    },
+    "stats": {
+      "total": "Entries total",
+      "forever": "Permanent",
+      "temporary": "Temporary",
+      "affecting": "Affecting someone"
+    },
+    "sort": {
+      "recent": "Newest first",
+      "oldest": "Oldest first",
+      "accounts": "Most accounts",
+      "expiring": "Expiring soon"
+    },
+    "searchPlaceholder": "Search by address, reason or provider",
+    "affectedUsers": "Connected from this address ({{count}})",
+    "noUsers": "No connections from this address",
+    "noUsersHint": "Nobody connected from this address in the last month — the block currently affects no one.",
+    "trialLabel": "trial",
+    "trialsBadge_one": "{{count}} trial",
+    "trialsBadge_few": "{{count}} trials",
+    "trialsBadge_many": "{{count}} trials",
+    "trialsBadge_other": "{{count}} trials",
+    "connsShort_one": "{{count}} connection",
+    "connsShort_few": "{{count}} connections",
+    "connsShort_many": "{{count}} connections",
+    "connsShort_other": "{{count}} connections"
   },
   "violations": {
     "title": "Violations",
@@ -1582,8 +1848,9 @@
       "pending": "Pending",
       "topViolators": "Top violators",
       "hwids": "Shared HWIDs",
-      "reports": "Reports & ASN",
-      "tuning": "Tuning"
+      "tuning": "Tuning",
+      "notices": "Warnings",
+      "asn": "ASN database"
     },
     "sharedHwids": {
       "title": "Shared HWID Devices",
@@ -1605,11 +1872,14 @@
       "lastActivityTooltip": "Most recent appearance of this HWID on a new account",
       "overThresholdBadge": "≥{{thr}} → ban",
       "overThresholdTooltip": "Account count has reached the hard-block threshold ({{thr}}) — the next violation gets hard_block",
+      "trialAbuseBadge": "{{count}} live trials → ban",
+      "trialAbuseTooltip": "More distinct accounts with a live trial than the threshold ({{thr}}) — this is trial farming, the violation gets hard_block",
       "stats": {
         "groups": "Devices",
         "accounts": "Accounts",
         "withActive": "With active",
-        "overThreshold": "Over ban threshold ({{thr}}+)"
+        "overThreshold": "Over ban threshold ({{thr}}+)",
+        "trialAbuse": "Trial farming (>{{thr}} live)"
       },
       "sort": {
         "accounts": "By accounts",
@@ -1636,6 +1906,9 @@
       "low": "Score 0–39. Informational notices, no action needed."
     },
     "actions": {
+      "warn": "Warn",
+      "warned": "Warning sent",
+      "warnTooltip": "Send the configured warning to the user without applying restrictions.",
       "block": "Block",
       "blockShort": "Block",
       "blockTooltip": "Block user in the panel. VPN access will be disabled.",
@@ -1669,12 +1942,12 @@
       "resolved": "Resolved"
     },
     "recommendedActions": {
-      "no_action": "No action",
-      "monitor": "Monitor",
-      "warn": "Warning",
-      "soft_block": "Soft block",
-      "temp_block": "Temp block",
-      "hard_block": "Hard block"
+      "no_action": "No action needed",
+      "monitor": "Watch",
+      "warn": "Warn",
+      "soft_block": "Review manually",
+      "temp_block": "Block temporarily",
+      "hard_block": "Block"
     },
     "filters": {
       "level": "Level",
@@ -1722,6 +1995,8 @@
       "countries": "Countries",
       "ipAddresses": "IP addresses",
       "scoreBreakdown": "Score Breakdown",
+      "torrent": "Torrent",
+      "scoreOutsideAnalyzers": "Score set outside the connection analyzers — there is no breakdown by them",
       "temporal": "Temporal",
       "geo": "Geo",
       "provider": "Provider",
@@ -1739,7 +2014,8 @@
       "model": "Model",
       "os": "OS",
       "addedAt": "Added",
-      "hwidMatch": "HWID match"
+      "hwidMatch": "HWID match",
+      "updatedAt": "Updated"
     },
     "connectionTypes": {
       "residential": "Residential",
@@ -1763,7 +2039,22 @@
     "noViolations": "No violations found",
     "allProcessed": "All violations processed",
     "noRecords": "No violation records for the selected period",
+    "warnReasons": {
+      "no_violation": "Violation not found",
+      "no_recipient": "The user has neither Telegram nor email — nowhere to send the warning",
+      "already_notified": "The user has already been warned about this violation",
+      "no_template": "No enabled warning template for this kind of violation",
+      "bedolaga_not_configured": "Bedolaga is not connected, and there will be no email: the customer has no email or Email is off in the template",
+      "user_not_found": "The customer is not found in the Bedolaga bot, and there will be no email: no email address or Email is off in the template",
+      "delivery_failed": "The Bedolaga bot rejected the warning, and there will be no email: no email address or Email is off in the template",
+      "mail_failed": "The bot did not deliver and our mail server could not send the email — check its settings",
+      "email_not_verified": "The customer's email is not confirmed and Telegram is unavailable. We don't write to unconfirmed addresses: one may belong to someone else",
+      "not_delivered": "Neither Telegram nor email delivered the warning",
+      "unknown": "The warning was not sent",
+      "no_channel": "Nothing to deliver with: the customer has no Telegram or email for the channels enabled in the template"
+    },
     "toast": {
+      "warned": "Warning sent",
       "resolved": "Violation processed",
       "annulled": "Violation annulled",
       "annulledAll": "All user violations annulled",
@@ -1815,7 +2106,29 @@
       "added": "HWID added to blacklist. Affected users: {{count}}",
       "removed": "HWID removed from blacklist",
       "affectedUsers": "Users with this HWID ({{count}})",
-      "noUsers": "No users found with this HWID"
+      "noUsers": "No users found with this HWID",
+      "noUsersHint": "The device may have been unlinked before the entry was added — then nothing was left to find. Unlinks that happen from now on are kept.",
+      "nothingFound": "Nothing found",
+      "searchPlaceholder": "Search by HWID or reason",
+      "unlinked": "unlinked",
+      "badgeLive_one": "{{count}} with a live subscription",
+      "badgeLive_few": "{{count}} with live subscriptions",
+      "badgeLive_many": "{{count}} with live subscriptions",
+      "badgeLive_other": "{{count}} with live subscriptions",
+      "badgeUnlinked_one": "{{count}} unlinked",
+      "badgeUnlinked_few": "{{count}} unlinked",
+      "badgeUnlinked_many": "{{count}} unlinked",
+      "badgeUnlinked_other": "{{count}} unlinked",
+      "stats": {
+        "total": "Entries total",
+        "live": "With a live subscription"
+      },
+      "sort": {
+        "recent": "Newest first",
+        "oldest": "Oldest first",
+        "users": "Most accounts",
+        "active": "Live subscriptions"
+      }
     },
     "analyzers": {
       "temporal": "Temporal (simultaneous connections)",
@@ -1824,7 +2137,7 @@
       "profile": "Profile (behavior deviation)",
       "device": "Device (fingerprint)",
       "hwid": "HWID (cross-account)",
-      "traffic_rate": "Traffic rate (excessive consumption)",
+      "traffic_rate": "Traffic usage (excessive consumption)",
       "torrent": "Torrent (P2P traffic)"
     },
     "exclusions": {
@@ -1845,7 +2158,8 @@
       "connection": "Connection",
       "hwid": "HWID device",
       "daysShort": "d",
-      "empty": "No events for this period"
+      "empty": "No events for this period",
+      "counter": "Page {{page}} of {{pages}} · {{total}} total"
     },
     "tuning": {
       "title": "Detector threshold tuning",
@@ -1861,6 +2175,129 @@
       "moreSettings": "Other settings",
       "needSettingsEdit": "No permission to change settings — preview only.",
       "noData": "No violations for this period — nothing to show."
+    },
+    "throttles": {
+      "description": "Throttling sits between a warning and a block. The person stays online: sites and messengers work, video and torrents don't. The limit is attached to the user's address by the node shaper, covers both directions and lifts instantly. The node-wide cap applies too — the lower one wins.",
+      "add": "Throttle",
+      "addTitle": "Throttle a user",
+      "addDesc": "Prefilled with the speed from settings. 0 or empty means no limit: the personal limit is lifted. Empty duration — indefinite, until lifted by hand.",
+      "rate": "Speed, kbit/s",
+      "ratePlaceholder": "0 — no limit",
+      "hours": "Lift after, hours",
+      "hoursPlaceholder": "indefinite",
+      "kbit": "kbit/s",
+      "forever": "indefinite",
+      "by": "Set by {{who}} · {{when}}",
+      "empty": "No limits",
+      "emptyDesc": "Nobody is throttled right now.",
+      "lift": "Lift",
+      "liftTitle": "Lift the limit?",
+      "liftDesc": "Speed returns to normal, and the user goes back to their previous squads if they were moved.",
+      "toast": {
+        "added": "User throttled",
+        "addedWithSquad": "User throttled and moved to the reserve squad",
+        "lifted": "Limit lifted",
+        "liftedWithSquad": "Limit lifted, user returned to previous squads",
+        "noLimit": "No limit: the personal limit is lifted",
+        "nothingToLift": "No limit: there was no personal limit anyway"
+      }
+    },
+    "recap": {
+      "hint": "Violations in {{days}} days: {{total}} (annulled: {{annulled}})"
+    },
+    "history": {
+      "title": "History over {{days}} days",
+      "summary": "{{total}} total, {{annulled}} annulled",
+      "annulled": "annulled"
+    },
+    "notices": {
+      "hint": "The customer gets these texts when an operator warns them or applies an action. Do not spell out what the detector saw: such hints are simply worked around.",
+      "saved": "Template saved",
+      "enabled": "Warn",
+      "minScore": "Auto-send threshold",
+      "off": "off",
+      "updatedBy": "edited by {{name}}",
+      "subjectPlaceholder": "Default: «{{subject}}»",
+      "bodyPlaceholder": "Warning text",
+      "kinds": {
+        "default": "General (subscription sharing)",
+        "temporal": "Temporal (simultaneous connections)",
+        "geo": "Geographic (impossible travel)",
+        "asn": "ASN (provider type)",
+        "profile": "Profile (behavior deviation)",
+        "device": "Device (fingerprint)",
+        "hwid": "HWID (cross-account)",
+        "user_agent": "User-Agent (client and version)",
+        "torrent": "Torrent (P2P traffic)",
+        "traffic_rate": "Traffic usage (excessive consumption)"
+      },
+      "minScoreHint": "Applies to auto-sending only: the «Warn» button sends regardless of the score",
+      "telegram": "Telegram",
+      "email": "Email",
+      "lastChannel": "At least one channel has to stay on — to stop warnings, use the «Warn» switch",
+      "channelOff": "off",
+      "editorFor": "Text for the channel",
+      "emptyBody": "The Telegram text is empty — this template sends nothing: the email and the cabinet banner are built from it too",
+      "telegramHint": "Telegram markup: <b>, <i>, <u>, <s>, <a href>, <code>, <pre>, <blockquote>, <tg-spoiler>. A line break is just Enter. The customer sees the same text in the cabinet, and the email is built from it unless it has its own.",
+      "previewTelegram": "What the customer sees in Telegram",
+      "previewEmpty": "Nothing yet",
+      "issuesTitle": "Telegram will reject this text",
+      "fixSpecialChars": "Escape special characters",
+      "saveBlocked": "Telegram will not accept a message with markup errors — fix the highlighted spots",
+      "subject": "Email subject",
+      "emailPlaceholder": "Empty — the email is built from the Telegram text",
+      "fillFromTelegram": "Start from the Telegram text",
+      "useTelegramText": "Build the email from the Telegram text again",
+      "emailAutoHint": "No custom HTML — the email is built from the Telegram text: line breaks, bold, links. To lay it out differently, start from the Telegram text and edit.",
+      "emailOwnHint": "The email goes out exactly like this. Its plain-text version comes from the Telegram text.",
+      "previewEmail": "What the email looks like",
+      "format": {
+        "toolbar": "Formatting",
+        "bold": "Bold",
+        "italic": "Italic",
+        "underline": "Underline",
+        "strike": "Strikethrough",
+        "spoiler": "Spoiler",
+        "code": "Monospace",
+        "link": "Link",
+        "quote": "Quote"
+      },
+      "markup": {
+        "line": "Line {{line}}:",
+        "more": "…and {{count}} more",
+        "raw_lt": "write «<» as &lt;",
+        "raw_gt": "write «>» as &gt;",
+        "raw_amp": "write «&» as &amp;",
+        "unknown_entity": "Telegram does not know {{entity}} — only &lt; &gt; &amp; &quot; and numeric ones like &#169;",
+        "unknown_tag": "Telegram does not support <{{tag}}>",
+        "line_break": "<{{tag}}> does not work in Telegram — a line break is just Enter",
+        "self_closing": "<{{tag}}/> must be opened and closed: <{{tag}}>…</{{tag}}>",
+        "bad_attr": "<{{tag}}> has no {{attr}} attribute",
+        "missing_attr": "<{{tag}}> needs the {{attr}} attribute",
+        "mismatched": "</{{tag}}> closes the wrong tag — close <{{expected}}> first",
+        "unexpected_close": "extra </{{tag}}>: this tag is not open",
+        "unclosed": "<{{tag}}> is not closed",
+        "inside_code": "formatting does not work inside <{{parent}}>: <{{tag}}>",
+        "nested_link": "a link inside a link does not work",
+        "nested_quote": "a quote inside a quote does not work"
+      }
+    },
+    "evidence": {
+      "title": "Connections behind the violation",
+      "groups": {
+        "geoSimultaneous": "From different countries at the same time",
+        "geoTravel": "Impossible travel",
+        "temporal": "Online at the same time",
+        "asn": "Suspicious networks"
+      },
+      "pool": "carrier pool",
+      "since": "since {{time}}"
+    },
+    "addresses": {
+      "title": "Addresses around the violation (±{{minutes}} min)",
+      "online": "online {{from}} — {{to}}",
+      "connections": "connections: {{count}}",
+      "nodes": "nodes: {{nodes}}"
     }
   },
   "admins": {
@@ -2031,13 +2468,15 @@
       "totalRecords": "Total records",
       "today": "Today",
       "activeAdmins": "Active admins",
-      "resourceTypes": "Resource types"
+      "resourceTypes": "Resource types",
+      "resourceTypesPeriod": "Sections in {{days}} days"
     },
     "period": {
       "all": "All",
       "24h": "24 hours",
       "7d": "7 days",
-      "30d": "30 days"
+      "30d": "30 days",
+      "custom": "Custom range"
     },
     "table": {
       "date": "Date",
@@ -2054,7 +2493,44 @@
       "settings": "Settings",
       "violation": "Violation",
       "automation": "Automation",
-      "system": "System"
+      "system": "System",
+      "finance": "Finance",
+      "script": "Scripts",
+      "squad": "Squads",
+      "template": "Templates",
+      "snippet": "Snippets",
+      "backup": "Backups",
+      "support": "Support",
+      "notification": "Notifications",
+      "api_key": "API keys",
+      "webhook": "Webhooks",
+      "user_blacklist": "Blacklist",
+      "user_preset": "Presets",
+      "report": "Reports",
+      "mailserver": "Mail",
+      "admin_plugin": "Plugins",
+      "internal": "Bot",
+      "diagnostic": "Diagnostics",
+      "log": "Logs",
+      "auth": "Sign-in",
+      "fleet": "Fleet",
+      "bedolaga_customer": "Bedolaga customers",
+      "bedolaga_marketing": "Bedolaga marketing",
+      "bedolaga_promo": "Bedolaga promo",
+      "2fa": "2FA",
+      "access_policy": "Access policies",
+      "analytics": "Analytics",
+      "bedolaga": "Bedolaga",
+      "blocked_ip": "Blocked IPs",
+      "bscheck": "BS-Check",
+      "config_profile": "Config profiles",
+      "dns": "DNS",
+      "hwid_blacklist": "HWID blacklist",
+      "oauth": "OAuth",
+      "public": "Public API",
+      "reputation": "IP reputation",
+      "session": "Sessions",
+      "support_event": "Support events"
     },
     "actions": {
       "create": "Create",
@@ -2070,7 +2546,268 @@
       "generate_token": "Generate token",
       "revoke_token": "Revoke token",
       "restart": "Restart",
-      "resolve": "Resolve"
+      "resolve": "Resolve",
+      "add": "Add",
+      "remove": "Remove",
+      "rename": "Rename",
+      "reset": "Reset",
+      "revoke": "Revoke",
+      "rotate": "Rotate",
+      "test": "Test",
+      "import": "Import",
+      "run": "Run",
+      "toggle": "Toggle",
+      "reorder": "Reorder",
+      "bulk_add": "Bulk add",
+      "bulk_delete": "Bulk delete",
+      "bulk_disable": "Bulk disable",
+      "bulk_enable": "Bulk enable",
+      "bulk_update": "Bulk update",
+      "creds": {
+        "set": "Save credentials",
+        "clear": "Remove credentials"
+      },
+      "token": {
+        "set": "Save token",
+        "clear": "Remove token"
+      },
+      "counter_reset": "Reset counter",
+      "attach_admin": "Attach to admin",
+      "attach_role": "Attach to role",
+      "login_telegram": "Telegram login",
+      "oauth_del_link": "Unlink OAuth",
+      "totp_confirm_setup": "Enable 2FA",
+      "totp_regen_backup": "Backup codes",
+      "wa_delete_credential": "Remove passkey",
+      "wa_register_finish": "Add passkey",
+      "revoke_others": "Revoke others",
+      "provider": {
+        "set": "Configure provider",
+        "clear": "Disable provider"
+      },
+      "connect": "Connect to store",
+      "disconnect": "Disconnect from store",
+      "install_plugin": "Install plugin",
+      "purchase": "Purchase",
+      "redeem": "Redeem code",
+      "restart_backend": "Restart backend",
+      "start_trial": "Start trial",
+      "sync_now": "Sync licenses",
+      "transfer_out": "Transfer licenses",
+      "uninstall_plugin": "Uninstall plugin",
+      "upload_plugin": "Upload plugin",
+      "export_ips": "Export IPs",
+      "set_log_level_endpoint": "Log level",
+      "start_series": "Start snapshots",
+      "stop_series": "Stop snapshots",
+      "template_activate": "Activate template",
+      "create_config_backup": "Config backup",
+      "create_db_backup": "Database backup",
+      "delete_backup": "Delete backup",
+      "export_full_config": "Export config",
+      "import_config": "Import config",
+      "import_full_config": "Import full config",
+      "import_users": "Import users",
+      "restore_db_backup": "Restore database",
+      "rotate_backups_endpoint": "Rotate backups",
+      "s3_delete": "Delete from S3",
+      "s3_settings_update": "S3 settings",
+      "s3_upload": "Upload to S3",
+      "send_backup_telegram": "Send to Telegram",
+      "test_s3_connection": "Test S3",
+      "upload_backup": "Upload backup",
+      "broadcast": {
+        "create": "Start broadcast",
+        "stop": "Stop broadcast"
+      },
+      "campaign": {
+        "create": "Create campaign",
+        "update": "Update campaign",
+        "delete": "Delete campaign"
+      },
+      "partner": {
+        "commission": "Partner commission"
+      },
+      "promo": {
+        "create": "Create promo code",
+        "update": "Update promo code",
+        "delete": "Delete promo code"
+      },
+      "subscription": {
+        "create": "Create subscription",
+        "deactivate": "Deactivate subscription",
+        "devices": "Add devices",
+        "extend": "Extend subscription",
+        "reset_devices": "Reset devices",
+        "traffic": "Add traffic"
+      },
+      "user": {
+        "balance": "Adjust balance",
+        "update": "Update customer"
+      },
+      "sync_blocklist": "Sync blocklist",
+      "add_to_blacklist": "Add to blacklist",
+      "remove_from_blacklist": "Remove from blacklist",
+      "sync_blacklists": "Sync blacklists",
+      "job": {
+        "create": "Create job",
+        "update": "Update job",
+        "delete": "Delete job"
+      },
+      "node": {
+        "check": "Check node"
+      },
+      "probe": "Probe",
+      "scan": "Scan",
+      "scan_cancel": "Cancel scan",
+      "vless": "VLESS test",
+      "vless_cancel": "Cancel VLESS test",
+      "record": {
+        "create": "Create record",
+        "update": "Update record",
+        "delete": "Delete record"
+      },
+      "create_account": "Add account",
+      "update_account": "Update account",
+      "delete_account": "Delete account",
+      "sync_account_now": "Sync account",
+      "test_account": "Test account",
+      "create_category": "Create category",
+      "update_category": "Update category",
+      "delete_category": "Delete category",
+      "create_item": "Create item",
+      "update_item": "Update item",
+      "delete_item": "Delete item",
+      "mark_paid": "Mark as paid",
+      "skip_cycle": "Skip cycle",
+      "create_payment": "Create payment",
+      "update_payment": "Update payment",
+      "delete_payment": "Delete payment",
+      "create_provider": "Add hoster",
+      "update_provider": "Update hoster",
+      "delete_provider": "Delete hoster",
+      "import_panel": "Import from panel",
+      "refresh_rates": "Refresh rates",
+      "reset_rate_to_auto": "Auto rate",
+      "set_rate": "Set rate",
+      "get": "Read",
+      "post": "Action",
+      "patch": "Edit",
+      "proxy_to_panel": "Panel request",
+      "proxy_to_panel_root": "Panel request",
+      "cancel_queue_item": "Cancel sending",
+      "clear_old_queue": "Clear queue",
+      "create_domain": "Create domain",
+      "update_domain": "Update domain",
+      "delete_domain": "Delete domain",
+      "create_smtp_credential": "Create SMTP credential",
+      "update_smtp_credential": "Update SMTP credential",
+      "delete_smtp_credential": "Delete SMTP credential",
+      "delete_inbox_item": "Delete email",
+      "reply_to_message": "Reply to email",
+      "retry_queue_item": "Retry sending",
+      "send_email": "Send email",
+      "send_test_email": "Test email",
+      "suppress_address": "Suppress address",
+      "unsuppress_address": "Unsuppress address",
+      "bulk_generate_tokens": "Bulk generate tokens",
+      "bulk_revoke_tokens": "Bulk revoke tokens",
+      "bulk_install_commands": "Install commands",
+      "create_external_server": "Add server",
+      "delete_external_server": "Delete server",
+      "generate_agent_token": "Generate token",
+      "revoke_agent_token": "Revoke token",
+      "shaper": {
+        "update": "Shaper settings"
+      },
+      "create_channel": "Create channel",
+      "update_channel": "Update channel",
+      "delete_channel": "Delete channel",
+      "delete_notification": "Delete notification",
+      "delete_old_notifications": "Clear old",
+      "delete_read_notifications": "Clear read",
+      "set_dnd": "Do not disturb",
+      "test_smtp_endpoint": "Test SMTP",
+      "update_smtp_config": "SMTP settings",
+      "sync_nodes": "Sync nodes",
+      "generate_report": "Generate report",
+      "send_report": "Send report",
+      "delete_report": "Delete report",
+      "create_script": "Create script",
+      "update_script": "Update script",
+      "delete_script": "Delete script",
+      "bulk_import_scripts": "Import scripts",
+      "import_script_from_url": "Import from URL",
+      "exec_script": "Run script",
+      "exec_script_bulk": "Bulk run",
+      "create_scheduled_task": "Create task",
+      "update_scheduled_task": "Update task",
+      "delete_scheduled_task": "Delete task",
+      "toggle_scheduled_task": "Toggle task",
+      "ip_whitelist_update": "IP whitelist",
+      "update_ip_whitelist": "IP whitelist",
+      "maxmind_update": "Update GeoIP",
+      "sync_trigger": "Trigger sync",
+      "trigger_sync": "Trigger sync",
+      "create_snippet": "Create snippet",
+      "update_snippet": "Update snippet",
+      "delete_snippet": "Delete snippet",
+      "create_external_squad": "Create external squad",
+      "update_external_squad": "Update external squad",
+      "delete_external_squad": "Delete external squad",
+      "create_internal_squad": "Create internal squad",
+      "update_internal_squad": "Update internal squad",
+      "delete_internal_squad": "Delete internal squad",
+      "create_template": "Create template",
+      "update_template": "Update template",
+      "delete_template": "Delete template",
+      "reorder_templates": "Reorder templates",
+      "assign": "Assign",
+      "unassign": "Unassign",
+      "attach": "Attachment",
+      "reply": "Reply",
+      "status": "Status change",
+      "set_priority": "Priority",
+      "snooze": "Snooze",
+      "unsnooze": "Unsnooze",
+      "attach_tag": "Add tag",
+      "detach_tag": "Remove tag",
+      "create_tag": "Create tag",
+      "create_macro": "Create macro",
+      "update_macro": "Update macro",
+      "delete_macro": "Delete macro",
+      "set_customer_note": "Customer note",
+      "run_sync": "Sync tickets",
+      "create_support_event": "Support event",
+      "bulk_reassign": "Bulk reassign",
+      "bulk_reset_traffic": "Bulk traffic reset",
+      "bulk_unassign_admin": "Bulk unassign",
+      "drop_connections": "Drop connections",
+      "reassign": "Reassign",
+      "unassign_admin": "Unassign",
+      "sync_hwid": "HWID sync",
+      "delete_user_hwid_device": "Delete device",
+      "delete_all_user_hwid_devices": "Delete all devices",
+      "purge_removed_hwid_devices": "Clear removed devices",
+      "create_preset": "Create preset",
+      "update_preset": "Update preset",
+      "delete_preset": "Delete preset",
+      "annul": "Annul",
+      "annul_bulk": "Bulk annul",
+      "annul_global": "Annul all",
+      "client_notified": "Warn customer",
+      "notice_template_updated": "Warning template",
+      "notify_violation_user": "Warning attempt",
+      "throttle": {
+        "add": "Throttle",
+        "remove": "Lift throttle"
+      },
+      "whitelist": {
+        "add": "Add to whitelist",
+        "update": "Update whitelist",
+        "remove": "Remove from whitelist"
+      },
+      "redeliver": "Redeliver"
     },
     "details_map": {
       "username": "Username",
@@ -2090,7 +2827,11 @@
         "host": "Host created",
         "admin": "Admin created",
         "role": "Role created",
-        "automation": "Automation created"
+        "automation": "Automation created",
+        "access_policy": "Access policy created",
+        "api_key": "API key created",
+        "webhook": "Webhook created",
+        "config_profile": "Config profile created"
       },
       "update": {
         "user": "User updated",
@@ -2099,7 +2840,11 @@
         "admin": "Admin updated",
         "role": "Role updated",
         "settings": "Settings changed",
-        "automation": "Automation updated"
+        "automation": "Automation updated",
+        "access_policy": "Access policy updated",
+        "api_key": "API key updated",
+        "webhook": "Webhook updated",
+        "config_profile": "Config profile updated"
       },
       "delete": {
         "user": "User deleted",
@@ -2107,25 +2852,34 @@
         "host": "Host deleted",
         "admin": "Admin deleted",
         "role": "Role deleted",
-        "automation": "Automation deleted"
+        "automation": "Automation deleted",
+        "access_policy": "Access policy deleted",
+        "api_key": "API key deleted",
+        "webhook": "Webhook deleted",
+        "config_profile": "Config profile deleted",
+        "internal": "Panel deletion via bot"
       },
       "enable": {
         "user": "User enabled",
         "node": "Node enabled",
         "host": "Host enabled",
-        "admin": "Admin enabled"
+        "admin": "Admin enabled",
+        "2fa": "2FA enabled"
       },
       "disable": {
         "user": "User disabled",
         "node": "Node disabled",
         "host": "Host disabled",
-        "admin": "Admin disabled"
+        "admin": "Admin disabled",
+        "2fa": "2FA disabled"
       },
       "login": {
-        "admin": "System login"
+        "admin": "System login",
+        "auth": "System login"
       },
       "logout": {
-        "admin": "System logout"
+        "admin": "System logout",
+        "auth": "System logout"
       },
       "reset_traffic": {
         "user": "User traffic reset"
@@ -2134,7 +2888,8 @@
         "system": "System sync"
       },
       "change_password": {
-        "admin": "Password changed"
+        "admin": "Password changed",
+        "auth": "Password changed"
       },
       "generate_token": {
         "node": "Node token generated"
@@ -2151,6 +2906,739 @@
       "automation": {
         "toggle_on": "Enabled the automation rule",
         "toggle_off": "Disabled the automation rule"
+      },
+      "login_telegram": {
+        "auth": "Telegram login"
+      },
+      "oauth_del_link": {
+        "auth": "OAuth sign-in unlinked"
+      },
+      "totp_confirm_setup": {
+        "auth": "2FA enabled"
+      },
+      "totp_regen_backup": {
+        "auth": "2FA backup codes regenerated"
+      },
+      "wa_delete_credential": {
+        "auth": "Passkey removed"
+      },
+      "wa_register_finish": {
+        "auth": "Passkey added"
+      },
+      "revoke": {
+        "session": "Session revoked",
+        "user": "User subscription revoked"
+      },
+      "revoke_others": {
+        "session": "Other sessions revoked"
+      },
+      "provider": {
+        "set": {
+          "oauth": "OAuth provider configured"
+        },
+        "clear": {
+          "oauth": "OAuth provider disabled"
+        }
+      },
+      "attach_admin": {
+        "access_policy": "Access policy attached to admin"
+      },
+      "attach_role": {
+        "access_policy": "Access policy attached to role"
+      },
+      "counter_reset": {
+        "admin": "Admin quota counter reset"
+      },
+      "connect": {
+        "admin_plugin": "Instance connected to the plugin store"
+      },
+      "disconnect": {
+        "admin_plugin": "Instance disconnected from the plugin store"
+      },
+      "install_plugin": {
+        "admin_plugin": "Plugin installed"
+      },
+      "purchase": {
+        "admin_plugin": "Plugin purchased"
+      },
+      "redeem": {
+        "admin_plugin": "Plugin code redeemed"
+      },
+      "restart_backend": {
+        "admin_plugin": "Backend restarted"
+      },
+      "start_trial": {
+        "admin_plugin": "Plugin trial started"
+      },
+      "sync_now": {
+        "admin_plugin": "Plugin licenses synced"
+      },
+      "transfer_out": {
+        "admin_plugin": "Licenses transferred to another instance"
+      },
+      "uninstall_plugin": {
+        "admin_plugin": "Plugin uninstalled"
+      },
+      "upload_plugin": {
+        "admin_plugin": "Plugin uploaded"
+      },
+      "export_ips": {
+        "analytics": "IP addresses exported"
+      },
+      "set_log_level_endpoint": {
+        "log": "Log level changed"
+      },
+      "start_series": {
+        "diagnostic": "Diagnostic snapshot series started"
+      },
+      "stop_series": {
+        "diagnostic": "Diagnostic snapshot series stopped"
+      },
+      "rotate": {
+        "api_key": "API key rotated"
+      },
+      "test": {
+        "webhook": "Test webhook sent"
+      },
+      "redeliver": {
+        "webhook": "Webhook delivery retried"
+      },
+      "import": {
+        "automation": "Automations imported"
+      },
+      "run": {
+        "automation": "Automation run manually"
+      },
+      "template_activate": {
+        "automation": "Automation template activated"
+      },
+      "toggle": {
+        "automation": "Automation toggled"
+      },
+      "create_config_backup": {
+        "backup": "Config backup created"
+      },
+      "create_db_backup": {
+        "backup": "Database backup created"
+      },
+      "delete_backup": {
+        "backup": "Backup deleted"
+      },
+      "export_full_config": {
+        "backup": "Full config exported"
+      },
+      "import_config": {
+        "backup": "Config imported"
+      },
+      "import_full_config": {
+        "backup": "Full config imported"
+      },
+      "import_users": {
+        "backup": "Users imported"
+      },
+      "restore_db_backup": {
+        "backup": "Database restored from backup"
+      },
+      "rotate_backups_endpoint": {
+        "backup": "Old backups rotated out"
+      },
+      "s3_delete": {
+        "backup": "Backup deleted from S3"
+      },
+      "s3_settings_update": {
+        "backup": "S3 settings changed"
+      },
+      "s3_upload": {
+        "backup": "Backup uploaded to S3"
+      },
+      "send_backup_telegram": {
+        "backup": "Backup sent to Telegram"
+      },
+      "test_s3_connection": {
+        "backup": "S3 connection tested"
+      },
+      "upload_backup": {
+        "backup": "Backup uploaded"
+      },
+      "broadcast": {
+        "create": {
+          "bedolaga": "Broadcast started"
+        },
+        "stop": {
+          "bedolaga": "Broadcast stopped"
+        }
+      },
+      "campaign": {
+        "create": {
+          "bedolaga": "Campaign created"
+        },
+        "update": {
+          "bedolaga": "Campaign updated"
+        },
+        "delete": {
+          "bedolaga": "Campaign deleted"
+        }
+      },
+      "partner": {
+        "commission": {
+          "bedolaga": "Partner commission changed"
+        }
+      },
+      "promo": {
+        "create": {
+          "bedolaga": "Promo code created"
+        },
+        "update": {
+          "bedolaga": "Promo code updated"
+        },
+        "delete": {
+          "bedolaga": "Promo code deleted"
+        }
+      },
+      "subscription": {
+        "create": {
+          "bedolaga": "Subscription created for customer"
+        },
+        "deactivate": {
+          "bedolaga": "Customer subscription deactivated"
+        },
+        "devices": {
+          "bedolaga": "Devices added to subscription"
+        },
+        "extend": {
+          "bedolaga": "Customer subscription extended"
+        },
+        "reset_devices": {
+          "bedolaga": "Customer devices reset"
+        },
+        "traffic": {
+          "bedolaga": "Traffic added to subscription"
+        }
+      },
+      "user": {
+        "balance": {
+          "bedolaga": "Customer balance adjusted"
+        },
+        "update": {
+          "bedolaga": "Customer updated"
+        }
+      },
+      "add": {
+        "blocked_ip": "IP added to blocklist",
+        "hwid_blacklist": "HWID added to blacklist"
+      },
+      "bulk_add": {
+        "blocked_ip": "IPs bulk-added to blocklist",
+        "user_blacklist": "Telegram IDs bulk-added to blacklist"
+      },
+      "remove": {
+        "blocked_ip": "IP removed from blocklist",
+        "hwid_blacklist": "HWID removed from blacklist"
+      },
+      "sync_blocklist": {
+        "blocked_ip": "Blocklist synced to nodes"
+      },
+      "add_to_blacklist": {
+        "user_blacklist": "Telegram ID added to blacklist"
+      },
+      "remove_from_blacklist": {
+        "user_blacklist": "Telegram ID removed from blacklist"
+      },
+      "sync_blacklists": {
+        "user_blacklist": "Blacklists synced"
+      },
+      "job": {
+        "create": {
+          "bscheck": "Check job created"
+        },
+        "update": {
+          "bscheck": "Check job updated"
+        },
+        "delete": {
+          "bscheck": "Check job deleted"
+        }
+      },
+      "node": {
+        "check": {
+          "bscheck": "Node checked"
+        }
+      },
+      "probe": {
+        "bscheck": "Targets probed"
+      },
+      "scan": {
+        "bscheck": "Address scan started"
+      },
+      "scan_cancel": {
+        "bscheck": "Address scan cancelled"
+      },
+      "token": {
+        "set": {
+          "bscheck": "BS-Check token saved",
+          "dns": "DNS provider token saved"
+        },
+        "clear": {
+          "bscheck": "BS-Check token removed"
+        }
+      },
+      "vless": {
+        "bscheck": "VLESS test started"
+      },
+      "vless_cancel": {
+        "bscheck": "VLESS test cancelled"
+      },
+      "creds": {
+        "set": {
+          "reputation": "Reputation service token saved",
+          "dns": "DNS provider connected"
+        },
+        "clear": {
+          "reputation": "Reputation service token removed",
+          "dns": "DNS provider disconnected"
+        }
+      },
+      "rename": {
+        "config_profile": "Config profile renamed"
+      },
+      "record": {
+        "create": {
+          "dns": "DNS record created"
+        },
+        "update": {
+          "dns": "DNS record updated"
+        },
+        "delete": {
+          "dns": "DNS record deleted"
+        }
+      },
+      "create_account": {
+        "finance": "Hoster account added"
+      },
+      "update_account": {
+        "finance": "Hoster account updated"
+      },
+      "delete_account": {
+        "finance": "Hoster account deleted"
+      },
+      "sync_account_now": {
+        "finance": "Hoster account synced"
+      },
+      "test_account": {
+        "finance": "Hoster account connection tested"
+      },
+      "create_category": {
+        "finance": "Category created"
+      },
+      "update_category": {
+        "finance": "Category updated"
+      },
+      "delete_category": {
+        "finance": "Category deleted"
+      },
+      "create_item": {
+        "finance": "Finance item created"
+      },
+      "update_item": {
+        "finance": "Finance item updated"
+      },
+      "delete_item": {
+        "finance": "Finance item deleted"
+      },
+      "mark_paid": {
+        "finance": "Item marked as paid"
+      },
+      "skip_cycle": {
+        "finance": "Billing cycle skipped"
+      },
+      "create_payment": {
+        "finance": "Payment added"
+      },
+      "update_payment": {
+        "finance": "Payment updated"
+      },
+      "delete_payment": {
+        "finance": "Payment deleted"
+      },
+      "create_provider": {
+        "finance": "Hoster added"
+      },
+      "update_provider": {
+        "finance": "Hoster updated"
+      },
+      "delete_provider": {
+        "finance": "Hoster deleted"
+      },
+      "import_panel": {
+        "finance": "Billing data imported from panel"
+      },
+      "refresh_rates": {
+        "finance": "Exchange rates refreshed"
+      },
+      "reset_rate_to_auto": {
+        "finance": "Exchange rate set back to automatic"
+      },
+      "set_rate": {
+        "finance": "Exchange rate set manually"
+      },
+      "bulk_delete": {
+        "host": "Hosts bulk-deleted",
+        "user": "Users bulk-deleted"
+      },
+      "bulk_disable": {
+        "host": "Hosts bulk-disabled",
+        "user": "Users bulk-disabled"
+      },
+      "bulk_enable": {
+        "host": "Hosts bulk-enabled",
+        "user": "Users bulk-enabled"
+      },
+      "bulk_update": {
+        "host": "Hosts bulk-updated"
+      },
+      "get": {
+        "internal": "Panel read via bot"
+      },
+      "post": {
+        "internal": "Panel action via bot"
+      },
+      "patch": {
+        "internal": "Panel change via bot"
+      },
+      "proxy_to_panel": {
+        "internal": "Panel request via bot"
+      },
+      "proxy_to_panel_root": {
+        "internal": "Panel request via bot"
+      },
+      "cancel_queue_item": {
+        "mailserver": "Email sending cancelled"
+      },
+      "clear_old_queue": {
+        "mailserver": "Outbound queue cleared"
+      },
+      "create_domain": {
+        "mailserver": "Mail domain created"
+      },
+      "update_domain": {
+        "mailserver": "Mail domain updated"
+      },
+      "delete_domain": {
+        "mailserver": "Mail domain deleted"
+      },
+      "create_smtp_credential": {
+        "mailserver": "SMTP credential created"
+      },
+      "update_smtp_credential": {
+        "mailserver": "SMTP credential updated"
+      },
+      "delete_smtp_credential": {
+        "mailserver": "SMTP credential deleted"
+      },
+      "delete_inbox_item": {
+        "mailserver": "Inbox email deleted"
+      },
+      "reply_to_message": {
+        "mailserver": "Email reply sent"
+      },
+      "retry_queue_item": {
+        "mailserver": "Email queued for retry"
+      },
+      "send_email": {
+        "mailserver": "Email sent"
+      },
+      "send_test_email": {
+        "mailserver": "Test email sent"
+      },
+      "suppress_address": {
+        "mailserver": "Address added to suppression list"
+      },
+      "unsuppress_address": {
+        "mailserver": "Address removed from suppression list"
+      },
+      "bulk_generate_tokens": {
+        "node": "Agent tokens bulk-generated"
+      },
+      "bulk_revoke_tokens": {
+        "node": "Agent tokens bulk-revoked"
+      },
+      "bulk_install_commands": {
+        "node": "Agent install commands generated"
+      },
+      "create_external_server": {
+        "node": "External server added"
+      },
+      "delete_external_server": {
+        "node": "External server deleted"
+      },
+      "generate_agent_token": {
+        "node": "Agent token generated"
+      },
+      "revoke_agent_token": {
+        "node": "Agent token revoked"
+      },
+      "reorder": {
+        "node": "Nodes reordered"
+      },
+      "shaper": {
+        "update": {
+          "node": "Node shaper settings changed"
+        }
+      },
+      "create_channel": {
+        "notification": "Delivery channel created"
+      },
+      "update_channel": {
+        "notification": "Delivery channel updated"
+      },
+      "delete_channel": {
+        "notification": "Delivery channel deleted"
+      },
+      "delete_notification": {
+        "notification": "Notification deleted"
+      },
+      "delete_old_notifications": {
+        "notification": "Old notifications deleted"
+      },
+      "delete_read_notifications": {
+        "notification": "Read notifications deleted"
+      },
+      "set_dnd": {
+        "notification": "Do-not-disturb changed"
+      },
+      "test_smtp_endpoint": {
+        "notification": "SMTP delivery tested"
+      },
+      "update_smtp_config": {
+        "notification": "SMTP settings changed"
+      },
+      "sync_nodes": {
+        "public": "Node sync triggered"
+      },
+      "create_support_event": {
+        "support_event": "External support event received"
+      },
+      "generate_report": {
+        "report": "Report generated"
+      },
+      "send_report": {
+        "report": "Report sent"
+      },
+      "delete_report": {
+        "report": "Report deleted"
+      },
+      "create_script": {
+        "script": "Script created"
+      },
+      "update_script": {
+        "script": "Script updated"
+      },
+      "delete_script": {
+        "script": "Script deleted"
+      },
+      "bulk_import_scripts": {
+        "script": "Scripts imported"
+      },
+      "import_script_from_url": {
+        "script": "Script imported from URL"
+      },
+      "exec_script": {
+        "script": "Script run on server"
+      },
+      "exec_script_bulk": {
+        "script": "Script run on multiple servers"
+      },
+      "create_scheduled_task": {
+        "script": "Scheduled task created"
+      },
+      "update_scheduled_task": {
+        "script": "Scheduled task updated"
+      },
+      "delete_scheduled_task": {
+        "script": "Scheduled task deleted"
+      },
+      "toggle_scheduled_task": {
+        "script": "Scheduled task toggled"
+      },
+      "reset": {
+        "settings": "Setting reset to default"
+      },
+      "ip_whitelist_update": {
+        "settings": "IP whitelist updated"
+      },
+      "update_ip_whitelist": {
+        "settings": "IP whitelist updated"
+      },
+      "maxmind_update": {
+        "settings": "GeoIP database updated"
+      },
+      "sync_trigger": {
+        "settings": "Sync triggered"
+      },
+      "trigger_sync": {
+        "settings": "Sync triggered"
+      },
+      "create_snippet": {
+        "snippet": "Snippet created"
+      },
+      "update_snippet": {
+        "snippet": "Snippet updated"
+      },
+      "delete_snippet": {
+        "snippet": "Snippet deleted"
+      },
+      "create_external_squad": {
+        "squad": "External squad created"
+      },
+      "update_external_squad": {
+        "squad": "External squad updated"
+      },
+      "delete_external_squad": {
+        "squad": "External squad deleted"
+      },
+      "create_internal_squad": {
+        "squad": "Internal squad created"
+      },
+      "update_internal_squad": {
+        "squad": "Internal squad updated"
+      },
+      "delete_internal_squad": {
+        "squad": "Internal squad deleted"
+      },
+      "create_template": {
+        "template": "Subscription template created"
+      },
+      "update_template": {
+        "template": "Subscription template updated"
+      },
+      "delete_template": {
+        "template": "Subscription template deleted"
+      },
+      "reorder_templates": {
+        "template": "Templates reordered"
+      },
+      "assign": {
+        "support": "Ticket assigned"
+      },
+      "unassign": {
+        "support": "Ticket unassigned"
+      },
+      "attach": {
+        "support": "Reply with attachment sent"
+      },
+      "reply": {
+        "support": "Reply sent to customer"
+      },
+      "status": {
+        "support": "Ticket status changed"
+      },
+      "set_priority": {
+        "support": "Ticket priority changed"
+      },
+      "snooze": {
+        "support": "Ticket snoozed"
+      },
+      "unsnooze": {
+        "support": "Ticket unsnoozed"
+      },
+      "attach_tag": {
+        "support": "Tag added to ticket"
+      },
+      "detach_tag": {
+        "support": "Tag removed from ticket"
+      },
+      "create_tag": {
+        "support": "Tag created"
+      },
+      "create_macro": {
+        "support": "Reply macro created"
+      },
+      "update_macro": {
+        "support": "Reply macro updated"
+      },
+      "delete_macro": {
+        "support": "Reply macro deleted"
+      },
+      "set_customer_note": {
+        "support": "Customer note changed"
+      },
+      "run_sync": {
+        "support": "Ticket sync triggered"
+      },
+      "bulk_reset_traffic": {
+        "user": "Users' traffic bulk-reset"
+      },
+      "bulk_reassign": {
+        "user": "Users bulk-reassigned to another admin"
+      },
+      "bulk_unassign_admin": {
+        "user": "Users bulk-unassigned from admin"
+      },
+      "drop_connections": {
+        "user": "User connections dropped"
+      },
+      "reassign": {
+        "user": "User reassigned to another admin"
+      },
+      "unassign_admin": {
+        "user": "User unassigned from admin"
+      },
+      "sync_hwid": {
+        "user": "HWID devices synced"
+      },
+      "delete_user_hwid_device": {
+        "user": "User HWID device deleted"
+      },
+      "delete_all_user_hwid_devices": {
+        "user": "All user HWID devices deleted"
+      },
+      "purge_removed_hwid_devices": {
+        "user": "Removed HWID devices of the user deleted from history"
+      },
+      "create_preset": {
+        "user_preset": "User preset created"
+      },
+      "update_preset": {
+        "user_preset": "User preset updated"
+      },
+      "delete_preset": {
+        "user_preset": "User preset deleted"
+      },
+      "annul": {
+        "violation": "Violation annulled"
+      },
+      "annul_bulk": {
+        "violation": "Violations bulk-annulled"
+      },
+      "annul_global": {
+        "violation": "All violations annulled"
+      },
+      "client_notified": {
+        "violation": "Customer warned about violation"
+      },
+      "notice_template_updated": {
+        "violation": "Warning template updated"
+      },
+      "notify_violation_user": {
+        "violation": "Customer warning not sent"
+      },
+      "throttle": {
+        "add": {
+          "violation": "User throttled"
+        },
+        "remove": {
+          "violation": "User throttle lifted"
+        }
+      },
+      "whitelist": {
+        "add": {
+          "violation": "User added to whitelist"
+        },
+        "update": {
+          "violation": "Whitelist entry updated"
+        },
+        "remove": {
+          "violation": "User removed from whitelist"
+        }
       }
     },
     "feed": {
@@ -2217,7 +3705,15 @@
         "update_smtp_credential": "SMTP credential updated",
         "delete_smtp_credential": "SMTP credential deleted"
       }
-    }
+    },
+    "dateFrom": "From",
+    "dateTo": "To",
+    "clearIpFilter": "Clear IP filter",
+    "filterByIp": "Show actions from this IP",
+    "history": "History",
+    "historyEmpty": "No audit entries for this object",
+    "historyOpen": "Full audit log",
+    "clearFilter": "Clear filter"
   },
   "logs": {
     "title": "System Logs",
@@ -2289,13 +3785,14 @@
     },
     "geo": {
       "title": "Connection Geography",
-      "tooltip": "Geographic distribution of user connections by city",
+      "tooltip": "Where connections came from in the period: unique users and addresses by country, region and city. The region comes from the GeoIP region name. Each city lists its 100 most active users.",
       "noData": "No geolocation data",
       "noDataHint": "Data will appear after first connections",
       "connections": "{{count}} connections",
       "users": "Users",
       "more": "more",
-      "uniqueUsers": "{{count}} users",
+      "uniqueUsers_one": "{{count}} user",
+      "uniqueUsers_other": "{{count}} users",
       "andMore": "+{{count}} more",
       "showAll": "Show all ({{count}})",
       "usersByCity": "Users by city",
@@ -2304,8 +3801,8 @@
       "connectionsColumn": "Connections",
       "uniqueUsersColumn": "Users",
       "searchPlaceholder": "Search by city or user...",
-      "citiesCount": "{{count}} cities",
-      "totalConnections": "{{formattedCount}} conn.",
+      "citiesCount_one": "{{count}} city",
+      "citiesCount_other": "{{count}} cities",
       "allCountries": "All countries",
       "sort": {
         "countDesc": "Connections (desc)",
@@ -2314,11 +3811,49 @@
         "usersAsc": "Users (asc)",
         "cityAsc": "City (A-Z)",
         "cityDesc": "City (Z-A)"
+      },
+      "ipsCount": "{{formatted}} IP",
+      "map": {
+        "aria": "Connections map",
+        "world": "World",
+        "russia": "Russia",
+        "metricUsers": "Users",
+        "metricIps": "IP addresses",
+        "zoomIn": "Zoom in",
+        "zoomOut": "Zoom out",
+        "reset": "Reset zoom",
+        "noConnections": "no connections",
+        "legendUsers": "users",
+        "legendIps": "addresses",
+        "hint": "Ctrl + scroll to zoom, drag to pan, click for details",
+        "topCountries": "Countries",
+        "topRegions": "Regions",
+        "noAreaData": "No connections in this period",
+        "showAll": "Show all ({{count}})",
+        "showTop": "Top {{count}} only",
+        "unknownRegion_one": "{{count}} user ({{ips}} IP) has addresses without a region: GeoIP does not know the region or names it unusually, most often on mobile networks.",
+        "unknownRegion_other": "{{count}} users ({{ips}} IPs) have addresses without a region: GeoIP does not know the region or names it unusually, most often on mobile networks.",
+        "region": "Region",
+        "country": "Country",
+        "share": "Share",
+        "clearSelection": "Clear selection",
+        "emptyArea": "Nobody connected from here in this period — at least from addresses GeoIP places here.",
+        "openRegions": "Regions of the country",
+        "cities": "Cities",
+        "nodes": "Nodes they connect through",
+        "topUsersOnly_one": "Showing the {{count}} most active",
+        "topUsersOnly_other": "Showing the {{count}} most active",
+        "pickCountry": "Country…",
+        "withConnections": "With connections",
+        "topRegionsRu": "Russian regions",
+        "regionRu": "Federal subject",
+        "loadFailed": "Could not load the regions map",
+        "noKnownRegions": "No region is known for anyone who connected from here — see the line below."
       }
     },
     "topUsers": {
       "title": "Top users by traffic",
-      "tooltip": "Users with the highest traffic consumption",
+      "tooltip": "Without dates — by the panel counter since the last traffic reset. With dates — traffic for the selected days from panel statistics.",
       "top10": "Top 10",
       "top20": "Top 20",
       "top50": "Top 50",
@@ -2327,7 +3862,8 @@
       "status": "Status",
       "traffic": "Traffic",
       "limit": "Limit",
-      "usage": "Usage"
+      "usage": "Usage",
+      "deleted": "deleted"
     },
     "status": {
       "ACTIVE": "Active",
@@ -2350,7 +3886,10 @@
         "violations": "Violations",
         "traffic": "Traffic"
       },
-      "compare": "Compare with previous period"
+      "compare": "Compare with previous period",
+      "today": "today",
+      "previousPeriod": "previous period",
+      "trafficUtcHint": "Traffic follows the panel statistics days (UTC)."
     },
     "onlineTrend": {
       "title": "Online trend",
@@ -2362,11 +3901,13 @@
       "peak": "Peak",
       "average": "Avg",
       "points": "Points",
-      "empty": "No data yet — online snapshots are recorded every minute."
+      "empty": "No data yet — online snapshots are recorded every minute.",
+      "avg": "Average",
+      "max": "Maximum"
     },
     "providers": {
       "title": "Providers & ASN",
-      "tooltip": "Connection types, ASN distribution, and security flags",
+      "tooltip": "Unique addresses users connected from in the period: connection types, providers (ASN) and the share of VPN, proxy, Tor and hosting.",
       "connectionTypes": "Connection Types",
       "topAsn": "Top ASN",
       "connectionType": {
@@ -2390,7 +3931,8 @@
       "found": "Found",
       "showing": "showing first",
       "preview": "Preview",
-      "downloadCsv": "Download CSV"
+      "downloadCsv": "Download CSV",
+      "exportTruncated": "Only the first {{count}} addresses were exported — narrow the period or filters."
     },
     "nodes": {
       "title": "Nodes",
@@ -2422,7 +3964,8 @@
       "cpu": "CPU",
       "ram": "RAM",
       "uptime": "Uptime",
-      "as": "AS"
+      "as": "AS",
+      "noFleetPermission": "Node metrics come from Fleet — the \"Fleet: view\" permission is required."
     },
     "retention": {
       "title": "Retention Analysis",
@@ -2458,17 +4001,27 @@
       "activeSub": "Connected during period",
       "newSub": "Registered",
       "churnedSub": "Stopped connecting",
-      "churnPctSub": "% churned"
+      "churnPctSub": "% churned",
+      "active": "Active",
+      "new": "New",
+      "churned": "Churned",
+      "churnPct": "Churn",
+      "retentionHint": "Connections are kept for {{days}} days — earlier periods are incomplete."
     },
     "ltv": {
-      "title": "User Lifetime Value",
-      "tooltip": "User lifetime estimate: average days between registration and last activity. LTV = avg lifetime × cost per user per month. Based on last 6 months data.",
-      "avgLifetime": "Avg Lifetime (days)",
-      "avgLifetimeSub": "Average time from registration to last connection",
-      "estimatedLtv": "Estimated LTV",
-      "estimatedLtvSub": "Cost per user over entire lifetime",
-      "sampleSize": "Sample Size",
-      "sampleSizeSub": "Users with activity in last 6 months"
+      "title": "User lifetime value (LTV)",
+      "tooltip": "LTV = ARPU × average lifetime. ARPU is Bedolaga top-ups for 30 days divided by the number of paid subscriptions. Lifetime runs from sign-up to the last time online (users from the last 12 months). For comparison — what an active user costs per month in recurring expenses.",
+      "avgLifetime": "Lifetime, days",
+      "avgLifetimeSub": "sign-up to last online, users: {{count}}",
+      "estimatedLtv": "LTV",
+      "estimatedLtvSub": "ARPU × lifetime",
+      "arpu": "ARPU per month",
+      "arpuSub": "top-ups for 30 days / paid subscriptions",
+      "costPerUser": "Cost per user per month",
+      "costPerUserSub": "recurring expenses / {{count}} active",
+      "revenueLine": "Top-ups for 30 days: {{revenue}}, paid subscriptions in Bedolaga: {{count}}.",
+      "bedolagaNotConfigured": "Bedolaga is not connected — there is nothing to compute ARPU and LTV from.",
+      "bedolagaUnavailable": "Bedolaga is not responding — ARPU and LTV are temporarily unavailable."
     },
     "ipPreview": {
       "ip": "IP",
@@ -2488,7 +4041,16 @@
       "regions": "Regions",
       "node": "Node",
       "topCountries": "Top countries",
-      "topRegions": "Top regions"
+      "topRegions": "Top regions",
+      "metric": {
+        "cpu": "CPU",
+        "memory": "RAM",
+        "disk": "Disk"
+      },
+      "rec": {
+        "overloaded": "Node {{node}} is overloaded: {{reasons}}",
+        "unbalanced": "Node {{node}} has {{users}} users online against a median of {{median}} — consider rebalancing."
+      }
     },
     "torrent": {
       "title": "Torrent traffic",
@@ -2501,12 +4063,19 @@
       "affectedNodes": "Affected nodes",
       "topNodes": "Top nodes",
       "topUsers": "Top users",
-      "topDestinations": "Top destinations"
+      "topDestinations": "Top destinations",
+      "tooltip": "Agent events on nodes for the selected period. Below is the summary of the panel torrent-blocker plugin: it is all-time only, so it is shown separately.",
+      "uniqueDestinations": "Destinations",
+      "eventsCount": "{{count}} evt.",
+      "usersCount": "{{count}} users",
+      "noAgentEvents": "The agent saw no torrents in this period.",
+      "panelTitle": "Panel plugin (torrent-blocker)",
+      "panelHint": "All-time — not added to the period above."
     }
   },
   "automations": {
     "title": "Automations",
-    "subtitle": "All automations in one place: rules, alerts, scripts, schedules",
+    "subtitle": "All automations in one place: rules, scripts, schedules",
     "hub": {
       "open": "Open",
       "sections": {
@@ -2515,8 +4084,8 @@
         "scripts": "Node scripts",
         "schedules": "Schedules"
       },
-      "nodeScriptsHint": "Shell-script catalog, run history and scheduled jobs live on the Fleet page. Jump straight to the section you need.",
-      "schedulesHint": "Scheduled jobs run scripts on nodes by cron expression. Create and edit them on Fleet → Scheduled.",
+      "nodeScriptsHint": "Shell-script catalog, run history and scheduled jobs live on the Servers page. Jump straight to the section you need.",
+      "schedulesHint": "Scheduled jobs run scripts on nodes by cron expression. Create and edit them on Servers → Schedules.",
       "scripts": {
         "catalog": "Script catalog",
         "catalogDesc": "Built-in and custom shell scripts. Run manually or on a schedule.",
@@ -2526,7 +4095,7 @@
         "terminalDesc": "Direct SSH terminal into a node through the panel."
       },
       "schedules": {
-        "fleet": "Scheduled jobs (Fleet)",
+        "fleet": "Node scheduled jobs",
         "fleetDesc": "CRON schedule for scripts on nodes. History, enable/disable.",
         "rules": "Schedule-triggered rules",
         "rulesDesc": "Rules with schedule trigger (cron/interval) — managed under the «Rules» tab."
@@ -2552,28 +4121,48 @@
     "test": "Test",
     "templates": {
       "auto_block_sharing": {
-        "description": "Automatically block users with violation score > 80"
+        "description": "Automatically block users with violation score > 80",
+        "name": "Block account sharing"
       },
       "node_monitoring": {
-        "description": "Telegram notification when a node is offline for > 5 minutes"
+        "description": "Telegram notification when a node is offline for > 5 minutes",
+        "name": "Node offline"
       },
       "cleanup_expired": {
-        "description": "Daily cleanup of users with subscriptions expired > 30 days"
+        "description": "Daily cleanup of users with subscriptions expired > 30 days",
+        "name": "Disable expired users"
       },
       "traffic_notification": {
-        "description": "Notify admin when user traffic exceeds 90%"
+        "description": "Notify admin when user traffic exceeds 90%",
+        "name": "Traffic running out"
       },
       "auto_restart_node": {
-        "description": "Automatically restart a node offline for > 15 minutes"
+        "description": "Automatically restart a node offline for > 15 minutes",
+        "name": "Restart a fallen node"
       },
       "node_traffic_alert": {
-        "description": "Telegram notification when user uses > N GB on a node"
+        "description": "Telegram notification when user uses > N GB on a node",
+        "name": "Heavy traffic on a node"
       },
       "daily_report": {
-        "description": "Daily Telegram summary at 00:00 UTC for the previous day"
+        "description": "Daily Telegram summary at midnight on the panel clock for the previous day",
+        "name": "Daily summary"
       },
       "auto_block_torrent": {
-        "description": "Automatically block users when torrent traffic is detected"
+        "description": "Automatically block users when torrent traffic is detected",
+        "name": "Block torrent users"
+      },
+      "node_cpu_high": {
+        "name": "Node CPU high",
+        "description": "Node CPU above 90% for more than 5 minutes"
+      },
+      "node_memory_high": {
+        "name": "Node memory almost full",
+        "description": "Node memory above 90% for more than 5 minutes"
+      },
+      "node_disk_high": {
+        "name": "Node disk almost full",
+        "description": "Node disk more than 90% full"
       }
     },
     "enabled": "enabled",
@@ -2639,21 +4228,37 @@
       "user_traffic_exceeded": "Traffic exceeded",
       "user_traffic_exceededDesc": "Triggers when a user exhausts their traffic limit",
       "torrent_detected": "Torrent detected",
-      "torrent_detectedDesc": "Triggers when BitTorrent traffic is detected for a user"
+      "torrent_detectedDesc": "Triggers when BitTorrent traffic is detected for a user",
+      "node_online": "Node back online",
+      "node_onlineDesc": "A node came back after going down",
+      "user_created": "User created",
+      "user_createdDesc": "A new user in the admin or via API",
+      "user_expired": "Subscription expired",
+      "user_expiredDesc": "A user subscription has ended"
     },
     "metrics": {
       "users_online": "Users online",
       "users_onlineDesc": "Current number of active connections across all nodes",
       "traffic_today": "Traffic today (GB)",
       "traffic_todayDesc": "Total traffic volume for today (in gigabytes)",
-      "node_uptime_percent": "Node uptime (%)",
-      "node_uptime_percentDesc": "Node availability percentage over the last 24 hours",
       "user_traffic_percent": "Traffic usage (%)",
       "user_traffic_percentDesc": "Percentage of traffic used from the limit",
       "user_node_traffic_gb": "Node traffic — total (GB)",
       "user_node_traffic_gbDesc": "Cumulative user traffic on a specific node",
       "user_node_traffic_today_gb": "Node traffic — today (GB)",
-      "user_node_traffic_today_gbDesc": "User traffic on a specific node for the current day"
+      "user_node_traffic_today_gbDesc": "User traffic on a specific node for the current day",
+      "user_traffic_today_gb": "User traffic today (GB)",
+      "user_traffic_today_gbDesc": "Sum across all nodes since midnight on the panel clock",
+      "node_cpu_percent": "Node CPU (%)",
+      "node_cpu_percentDesc": "CPU load from Fleet metrics",
+      "node_memory_percent": "Node RAM (%)",
+      "node_memory_percentDesc": "Memory used from Fleet metrics",
+      "node_disk_percent": "Node disk (%)",
+      "node_disk_percentDesc": "Disk space used from Fleet metrics",
+      "violations_last_hour": "Violations in the last hour",
+      "violations_last_hourDesc": "System-wide violation spike",
+      "users_new_today": "New users today",
+      "users_new_todayDesc": "Sign-ups since midnight on the panel clock"
     },
     "operators": {
       "eq": "equal (=)",
@@ -2663,15 +4268,60 @@
       "lt": "less (<)",
       "lte": "less or equal (≤)",
       "contains": "contains",
-      "not_contains": "does not contain"
+      "not_contains": "does not contain",
+      "in": "in list",
+      "not_in": "not in list"
     },
     "conditionFields": {
-      "score": "Score",
-      "percent": "Percent (%)",
-      "traffic_gb": "Traffic (GB)",
-      "uptime": "Uptime (%)",
-      "online_count": "Online count",
-      "days_expired": "Days expired"
+      "score": "Violation score",
+      "percent": "Used, %",
+      "traffic_gb": "Traffic, GB",
+      "offline_minutes": "Minutes offline",
+      "event_count": "Torrent events",
+      "users_online": "Users online",
+      "traffic_today_gb": "Traffic today, GB",
+      "over_percent": "Over threshold, %",
+      "over_gb": "Over threshold, GB",
+      "users_total": "Total users",
+      "nodes_online": "Nodes online",
+      "violations_today": "Violations today",
+      "recommended_action": "Recommended action",
+      "country": "Country",
+      "countries": "Countries",
+      "asn_types": "Provider types",
+      "is_mobile": "Mobile network",
+      "is_datacenter": "Datacenter",
+      "is_vpn": "VPN",
+      "unique_ips": "Distinct addresses",
+      "simultaneous": "Simultaneous connections",
+      "devices": "Devices",
+      "window_events": "Events in 30 min",
+      "peers": "Swarm addresses",
+      "node_name": "Node",
+      "users_before": "Users on the node before",
+      "country_code": "Node country",
+      "days_left": "Days left in subscription",
+      "tag": "User tag",
+      "squads": "User squads",
+      "value": "Metric value",
+      "cpu": "CPU, %",
+      "memory": "RAM, %",
+      "disk": "Disk, %",
+      "violations_last_hour": "Violations in an hour",
+      "users_new_today": "New users",
+      "downtime_minutes": "Down for, min",
+      "created_by": "Created by",
+      "violation_kind": "Main analyzer",
+      "trial_abuse": "Trial abuse",
+      "trial_abuse_type": "Trial abuse kind",
+      "signals": "Triggered hard-block rules",
+      "reasons": "Reasons (text)",
+      "device_limit": "Device limit",
+      "simultaneous_sources": "Simultaneous sources",
+      "simultaneous_addresses": "Simultaneous addresses",
+      "simultaneous_excess": "Sources above the device limit",
+      "effective_threshold": "Threshold with buffers",
+      "effective_excess": "Sources above the threshold with buffers"
     },
     "actionTypes": {
       "disable_user": "Disable user",
@@ -2691,7 +4341,11 @@
       "reset_traffic": "Reset traffic",
       "reset_trafficDesc": "Resets user traffic counters to zero",
       "force_sync": "Sync nodes",
-      "force_syncDesc": "Force-updates configuration on all nodes"
+      "force_syncDesc": "Force-updates configuration on all nodes",
+      "throttle_user": "Limit speed",
+      "throttle_userDesc": "Throttle the user via the shaper — softer than blocking",
+      "warn_user": "Warn user",
+      "warn_userDesc": "Message the customer using a template from Violations → Warnings"
     },
     "actionDescs": {
       "disable_user": "Automatically deactivates user account",
@@ -2797,7 +4451,13 @@
       "edit": "Edit",
       "test": "Test",
       "delete": "Delete",
-      "times": "times"
+      "times": "times",
+      "runNow": "Run now",
+      "log": "Log",
+      "logEmpty": "No triggers yet",
+      "openUser": "open user",
+      "openNode": "open nodes",
+      "andMore": "+ {{count}} more"
     },
     "logsTab": {
       "filters": "Filters:",
@@ -2810,7 +4470,8 @@
       "from": "From",
       "to": "To",
       "noLogs": "No log entries",
-      "page": "Page {{page}} of {{pages}} ({{total}} entries)"
+      "page": "Page {{page}} of {{pages}} ({{total}} entries)",
+      "allRules": "All rules"
     },
     "cronBuilder": {
       "presets": "Presets",
@@ -2896,9 +4557,13 @@
       "when": "When:",
       "then": "Then:",
       "activating": "Activating...",
-      "activate": "Activate",
+      "activate": "Create rule",
       "templateActivated": "Template \"{{name}}\" activated",
-      "activateError": "Failed to activate template"
+      "activateError": "Failed to activate template",
+      "templateCreatedDisabled": "Rule \"{{name}}\" was created disabled — review and enable it",
+      "confirmTitle": "Create rule \"{{name}}\"?",
+      "confirmDestructive": "The rule changes users or nodes, so it is created disabled. Review its settings and enable it yourself.",
+      "confirmNotify": "The rule only sends notifications and is enabled right away."
     },
     "constructor": {
       "editTitle": "Edit rule",
@@ -2943,7 +4608,7 @@
       "categoryHint": "Category helps group rules for easy search and filtering.",
       "categoryAutoHint": " Suggested automatically, but you can change it.",
       "conditionsTitle": "Additional conditions",
-      "conditionsHint": "Optional step. Add conditions for more precise filtering. Rule fires only if ALL specified conditions are met simultaneously (AND logic). Without conditions, the rule fires on every trigger event.",
+      "conditionsHint": "Optional step. Add conditions for more precise filtering: the rule fires when all conditions or any of them are met — choose below. Without conditions, the rule fires on every trigger event.",
       "conditionN": "Condition {{n}}",
       "field": "Field",
       "selectField": "Select field",
@@ -3038,7 +4703,67 @@
       "topicService": "Service",
       "topicType": "Type",
       "topicUsers": "Users",
-      "topicViolations": "Violations"
+      "topicViolations": "Violations",
+      "cronZone": "Time follows the panel clock ({{zone}})",
+      "listValueHint": "Several values separated by commas",
+      "extra": {
+        "title": "Extra",
+        "blockHours": "Block for, hours",
+        "blockHoursHint": "0 — forever. Otherwise the user is re-enabled automatically.",
+        "alsoSend": "Send to",
+        "channel": {
+          "in_app": "to the bell",
+          "email": "by email"
+        },
+        "severity": "Severity",
+        "severityLevel": {
+          "info": "Normal",
+          "warning": "Warning",
+          "critical": "Critical"
+        },
+        "buttons": "Action buttons under the message (block, open user)",
+        "maxPerHour": "At most restarts per hour",
+        "maxPerHourHint": "0 — no limit. Keeps a node that won't come up from being restarted in a loop.",
+        "onlySquads": "Only users from squads",
+        "onlySquadsHint": "Nothing selected — all squads.",
+        "onlyTag": "Only with tag",
+        "telegram": "Telegram"
+      },
+      "matchLabel": "Fire when these are met:",
+      "match": {
+        "all": "all conditions",
+        "any": "any condition"
+      },
+      "cooldown": "Pause between triggers, min",
+      "cooldownHint": "Per user or node. 0 — default.",
+      "chain": {
+        "title": "Then also",
+        "add": "Add action",
+        "message": "Notification text",
+        "hint": "Run in order after the main action. Skipped if the main action fails."
+      },
+      "throttle": {
+        "title": "Speed limit",
+        "rate": "Speed, kbit/s",
+        "hours": "For how many hours",
+        "hint": "Empty — speed and period from the violation settings. 0 hours — until removed manually."
+      },
+      "warn": {
+        "title": "Customer warning",
+        "hint": "Works on violation and torrent events: the template is picked by the violation.",
+        "force": "Send even if this violation was already reported"
+      },
+      "quiet": {
+        "title": "Quiet hours",
+        "from": "From",
+        "to": "To",
+        "hint": "During this window notifications pile up and go out as one digest at its end. Critical ones go right away. Time zone: {{tz}}."
+      },
+      "forMinutes": "Holds for at least, min",
+      "forMinutesHint": "A single spike is not worth waking anyone — fires only if the value holds this long.",
+      "conditionsAnyLabel": "WITH CONDITIONS (any one is enough)",
+      "selectValue": "Select value",
+      "reasonsHint": "Reason text in the detector's language, matched as a substring with contains or not contains. Wording changes between versions — for trial abuse the Trial abuse and Triggered hard-block rules fields are more reliable."
     },
     "testResult": {
       "title": "Test result",
@@ -3049,10 +4774,90 @@
       "details": "Details",
       "matchingTargets": "Matching targets",
       "expectedActions": "Expected actions",
-      "matchingTargetsMax": "Matching targets (max 50)"
+      "matchingTargetsMax": "Matching targets (max 50)",
+      "notFound": "Rule not found",
+      "cronNow": "The schedule matches the current minute",
+      "cronNotNow": "The schedule does not fire right now",
+      "eventHint": "Fires on the next matching event"
     },
     "deleteRuleDescription": "This rule will stop running immediately. Already-queued actions will be cancelled.",
-    "deleteRuleTitle": "Delete automation rule?"
+    "deleteRuleTitle": "Delete automation rule?",
+    "runNowDone": "Rule executed",
+    "runNowSkipped": "Conditions not met — action skipped",
+    "runNowFailed": "Rule failed",
+    "export": "Export",
+    "import": "Import",
+    "importDone": "Imported rules: {{created}}, failed: {{errors}}. New rules are disabled.",
+    "importFailed": "Import failed",
+    "importBadFile": "This is not an automations export file",
+    "delayed": {
+      "when": "Run after",
+      "duration": "Duration",
+      "durationUnit": "h — empty: no end",
+      "hoursAfter": "h after the trigger",
+      "now": "h — empty or 0: right away",
+      "unlessSupport": "Skip if the customer has written to support meanwhile",
+      "recheckHint": "Before a delayed step we check that the violation is not annulled or resolved by an operator, the customer is not whitelisted and the measure is not already in place. Disabling the rule cancels waiting steps. If the warning in this chain did not reach the customer, the delayed measure is not queued.",
+      "orderHint": "Step delays must not decrease: the order in the list is the order of execution",
+      "after": "in {{delay}}",
+      "hours": "{{n}} h",
+      "minutes": "{{n}} min",
+      "badge": "delayed step",
+      "scheduled": "Waiting: {{action}} — {{time}}",
+      "reasons": {
+        "rule_disabled": "the rule is disabled — step cancelled",
+        "violation_not_found": "the violation is gone",
+        "violation_annulled": "the violation was annulled",
+        "violation_resolved": "the violation was already resolved",
+        "user_not_found": "the customer is no longer in the panel",
+        "already_applied": "the measure is already in place",
+        "whitelisted": "the customer is whitelisted",
+        "support_contacted": "the customer wrote to support — an operator decides",
+        "already_scheduled": "this step is already waiting",
+        "warning_not_delivered": "the warning did not reach the customer",
+        "payment_received": "the customer paid after the trigger",
+        "active_paid_subscription": "the customer already has a paid subscription"
+      },
+      "notQueued": "Not queued: {{action}} — {{reason}}"
+    },
+    "accomplices": {
+      "option": "Also trial-abuse accomplices on the same HWID",
+      "hint": "Like the built-in auto-block: other subscriptions with a live trial on the same device. Without them the ring keeps working — after the measure hits one, the rest no longer match the rule. Already blocked, throttled and whitelisted customers are left alone.",
+      "short": "+ HWID accomplices",
+      "summary": "Accomplices: applied {{done}}, skipped {{skipped}}"
+    },
+    "conditionValues": {
+      "trial_abuse": {
+        "true": "yes",
+        "false": "no"
+      },
+      "trial_abuse_type": {
+        "multiple_active_trials": "Several accounts with a live trial on one device",
+        "repeated_trial": "Repeated trial of one account on one device"
+      },
+      "signals": {
+        "trial_abuse": {
+          "active_trials": "Trial abuse: several live trials on a device",
+          "repeated_trial": "Trial abuse: repeated trial on a device"
+        },
+        "hwid": {
+          "accounts": "Many accounts on one device",
+          "matches": "Mass HWID matches"
+        },
+        "sharing": {
+          "sources": "Abnormally many sources",
+          "simultaneous": "Many simultaneous connections",
+          "devices": "Many devices by fingerprint",
+          "excess": "Sharing above the device limit"
+        }
+      }
+    },
+    "payment": {
+      "unlessPaid": "Skip if the customer already has a paid subscription",
+      "unlessPaidAfter": "Skip if the customer paid after the trigger",
+      "hint": "Paid means a live subscription without a trial tag or squad (Settings → Violations). The customer's other accounts are found by Telegram ID, or by email without one. Payment after the trigger is checked against Bedolaga transactions, or by subscription status without it.",
+      "short": "· except paying"
+    }
   },
   "settings": {
     "title": "Settings",
@@ -3060,7 +4865,8 @@
     "tabs": {
       "general": "General",
       "auth": "Auth methods",
-      "faq": "FAQ"
+      "faq": "FAQ",
+      "diagnostics": "Diagnostics"
     },
     "searchPlaceholder": "Search settings...",
     "filterInCategory": "Filter in this category...",
@@ -3083,10 +4889,11 @@
     },
     "subcategories": {
       "topics": "💬 Notification topics",
+      "types": "🔔 Telegram notification types",
       "thresholds": "📐 Detection thresholds",
       "patterns": "🔤 User-Agent patterns",
       "torrent": "🧲 Torrent blocker",
-      "traffic_rate": "📈 Traffic rate",
+      "traffic_rate": "📈 Traffic usage",
       "hard_block": "🚫 Hard block",
       "trial": "🆓 Trial user detection",
       "auth_methods": "🔑 Auth methods",
@@ -3097,7 +4904,36 @@
       "rate_limits": "🚦 Rate limits",
       "cache": "💾 Cache",
       "violation_pipeline": "🔍 Violation detection pipeline",
-      "admin_restrictions": "🔐 Admin restrictions"
+      "admin_restrictions": "🔐 Admin restrictions",
+      "general": "⚙️ General",
+      "support": "🎫 Support",
+      "s3": "☁️ S3 storage",
+      "throttle": "🐌 Soft block",
+      "node_attacks": "💥 Node attacks",
+      "main": "📌 Basics",
+      "delivery": "📨 Delivery",
+      "currency": "💱 Currencies",
+      "reminders": "⏰ Reminders",
+      "autosync": "🔄 Hoster autosync",
+      "income": "💳 Income",
+      "daily": "📅 Daily report",
+      "weekly": "🗓️ Weekly report",
+      "monthly": "📆 Monthly report",
+      "schedule": "⏲️ Schedule",
+      "rotation": "🧹 Rotation",
+      "monitoring": "🚨 Monitoring",
+      "analyzers": "🧠 Analyzers",
+      "panel": "🎛️ Panel",
+      "sessions": "🔐 Sessions and tokens",
+      "logs": "📝 Logs",
+      "integrations": "🔌 External services",
+      "dns_providers": "🌐 DNS provider keys",
+      "ip_reputation": "🕵️ IP reputation",
+      "oauth": "🔑 Sign-in providers",
+      "smtp": "📮 SMTP and delivery",
+      "tls": "🔒 TLS certificates",
+      "antispam": "🛡️ Anti-spam",
+      "retention": "🗃️ Mail retention"
     },
     "faq": {
       "description": "Common questions, setup guides, and fixes for typical problems. Expand a question to see the answer.",
@@ -3217,6 +5053,7 @@
         "squads": "Squads",
         "hwid_devices": "HWID Devices",
         "node_traffic": "Node Traffic",
+        "subscription_request_history": "Subscription Requests",
         "asn": "ASN Database"
       }
     },
@@ -3239,7 +5076,10 @@
       "connect": "Link {{provider}}",
       "noneConfigured": "Providers not configured (need client_id/secret from a superadmin).",
       "config": "Provider config (superadmin)",
-      "redirectHint": "Redirect URI in the Google/GitHub app: <origin>/oauth/callback",
+      "redirectHint": "Redirect URI in the provider app: <origin>/oauth/callback",
+      "oidcHint": "Any OpenID Connect provider: PocketID, Authentik, Keycloak, Zitadel… Endpoints are discovered from the issuer URL.",
+      "oidcIssuerPh": "Issuer URL (e.g. https://id.example.com)",
+      "oidcNamePh": "Login button label (e.g. PocketID)",
       "saved": "Provider saved",
       "removed": "Provider disabled",
       "unlinked": "Unlinked",
@@ -3348,6 +5188,42 @@
         "label": "💬 Notifications chat ID",
         "description": "Telegram chat/group ID for notifications"
       },
+      "notifications_rich_enabled": {
+        "label": "✨ Rich notification styling",
+        "description": "Send Telegram notifications as rich cards (Bot API 10.1+): tables, collapsible sections, quotes, buttons right in the card, fields copied with a tap. Falls back to plain HTML automatically if Telegram rejects it"
+      },
+      "notifications_users_enabled": {
+        "label": "👤 Users",
+        "description": "Send Telegram notifications about users"
+      },
+      "notifications_nodes_enabled": {
+        "label": "🖥️ Nodes",
+        "description": "Send Telegram notifications about nodes"
+      },
+      "notifications_service_enabled": {
+        "label": "🔧 Service",
+        "description": "Send service Telegram notifications"
+      },
+      "notifications_hwid_enabled": {
+        "label": "🔑 HWID",
+        "description": "Send Telegram notifications about HWID devices"
+      },
+      "notifications_crm_enabled": {
+        "label": "💼 CRM",
+        "description": "Send Telegram notifications about CRM and infrastructure billing"
+      },
+      "notifications_errors_enabled": {
+        "label": "❗ Errors",
+        "description": "Send Telegram notifications about errors"
+      },
+      "notifications_violations_enabled": {
+        "label": "🛡️ Violations",
+        "description": "Send Telegram notifications about violations"
+      },
+      "notifications_finance_enabled": {
+        "label": "💰 Finance",
+        "description": "Send financial Telegram notifications and reminders"
+      },
       "notifications_topic_users": {
         "label": "👤 Topic: Users",
         "description": "Topic ID for user notifications"
@@ -3364,6 +5240,10 @@
         "label": "🔑 Topic: HWID",
         "description": "Topic ID for HWID notifications"
       },
+      "notifications_topic_crm": {
+        "label": "💼 Topic: CRM",
+        "description": "Topic ID for CRM and infrastructure billing"
+      },
       "notifications_topic_violations": {
         "label": "🛡️ Topic: Violations",
         "description": "Topic ID for violation notifications"
@@ -3371,6 +5251,14 @@
       "notifications_topic_errors": {
         "label": "❗ Topic: Errors",
         "description": "Topic ID for error notifications"
+      },
+      "notifications_topic_finance": {
+        "label": "💰 Topic: Finance",
+        "description": "Topic ID for financial notifications and reminders"
+      },
+      "notifications_topic_backups": {
+        "label": "💾 Topic: Backups",
+        "description": "Topic ID for backup files; empty — they go to the service topic"
       },
       "sync_interval_seconds": {
         "label": "🔄 Sync interval",
@@ -3386,7 +5274,7 @@
       },
       "reports_daily_time": {
         "label": "🕐 Daily report time",
-        "description": "Daily report send time (HH:MM UTC)"
+        "description": "Daily report send time (HH:MM, panel time zone)"
       },
       "reports_weekly_enabled": {
         "label": "📆 Weekly reports",
@@ -3398,7 +5286,7 @@
       },
       "reports_weekly_time": {
         "label": "🕐 Weekly report time",
-        "description": "Weekly report send time (HH:MM UTC)"
+        "description": "Weekly report send time (HH:MM, panel time zone)"
       },
       "reports_monthly_enabled": {
         "label": "🗓️ Monthly reports",
@@ -3410,7 +5298,7 @@
       },
       "reports_monthly_time": {
         "label": "🕐 Monthly report time",
-        "description": "Monthly report send time (HH:MM UTC)"
+        "description": "Monthly report send time (HH:MM, panel time zone)"
       },
       "reports_min_score": {
         "label": "📐 Minimum score",
@@ -3432,9 +5320,21 @@
         "label": "🏷️ Panel name",
         "description": "Project name displayed in the sidebar (next to the logo)"
       },
+      "display_timezone": {
+        "label": "🕒 Time zone",
+        "description": "IANA zone, e.g. Europe/Moscow. All times are shown in it: web panel, bot, notifications, exports and report times. The database keeps time in UTC"
+      },
+      "web_panel_public_url": {
+        "label": "🔗 Public panel URL",
+        "description": "https address of the web panel. Used by the bot's \"Open panel\" button (Telegram Mini App). Empty — falls back to APP_PUBLIC_URL"
+      },
       "auth_telegram_enabled": {
         "label": "✈️ Telegram Authentication",
         "description": "Allow login via Telegram Login Widget"
+      },
+      "auth_telegram_webapp_enabled": {
+        "label": "✈️ Telegram Mini App auto-login",
+        "description": "Sign in automatically when the panel is opened inside Telegram (Mini App). Requires Telegram authentication to be enabled"
       },
       "auth_password_enabled": {
         "label": "🔒 Password Authentication",
@@ -3443,6 +5343,14 @@
       "auth_totp_required": {
         "label": "🔐 Mandatory 2FA (TOTP)",
         "description": "Require TOTP setup for all accounts"
+      },
+      "webauthn_rp_id": {
+        "label": "🔑 Passkey domain (RP ID)",
+        "description": "Domain passkeys are bound to, e.g. panel.example.com. Empty — the domain the panel is opened on. After a change, passkeys added under the previous domain stop working"
+      },
+      "webauthn_origin": {
+        "label": "🔑 Passkey origin",
+        "description": "Panel address with the scheme, e.g. https://panel.example.com. Empty — built from the request headers (Host and X-Forwarded-Proto). Set it if the proxy in front of the panel does not pass X-Forwarded-Proto"
       },
       "auth_max_attempts": {
         "label": "🚫 Max attempts before lockout",
@@ -3474,7 +5382,7 @@
       },
       "maxmind_source": {
         "label": "🌍 MaxMind GeoIP source",
-        "description": "auto — GitHub (ltsdev/maxmind) then MaxMind; github — GitHub only (no key); maxmind — official only (key required)"
+        "description": "auto — GitHub mirrors (P3TERX, GitSquared), then MaxMind; github — mirrors only (no key); maxmind — official only (key required). Own mirror — MAXMIND_MIRROR_URL variable"
       },
       "notifications_topic_id": {
         "label": "💬 Topic: Default (fallback)",
@@ -3541,8 +5449,8 @@
         "description": "Delete synced Subscription Request History records older than N days. 0 = keep forever"
       },
       "violations_max_simultaneous_ips": {
-        "label": "🌐 Max simultaneous IPs",
-        "description": "Max simultaneous IPs above the device limit to trigger a violation (0 = auto from device count)"
+        "label": "🌐 Shared simultaneous IP limit",
+        "description": "One simultaneous-source limit for all users instead of their device limit; network-switch and CGNAT buffers are added on top. 0 = each user's own device limit from the panel"
       },
       "violations_geo_max_city_distance_km": {
         "label": "📏 Max inter-city distance (km)",
@@ -3550,7 +5458,15 @@
       },
       "violations_hwid_max_accounts": {
         "label": "👥 Max accounts per HWID",
-        "description": "Number of accounts sharing one HWID that triggers a violation (default 2)"
+        "description": "How many distinct accounts may share one HWID WITHOUT triggering — a violation starts at the next account (value 2 → fires on the third). Subscriptions of the same person count as one account: grouped by telegram_id, or by email when the user signed up without Telegram"
+      },
+      "violations_hwid_max_active_trials": {
+        "label": "🎁 Max active trials per HWID",
+        "description": "How many distinct accounts with a LIVE trial subscription may share one device without triggering. Catches trial farming via fresh accounts while ignoring both the normal «trial expired → paid plan purchased» upgrade and two paying people sharing a device. Trial status is determined by the tag and internal squad settings below. 0 = disabled"
+      },
+      "violations_hwid_max_trial_subs": {
+        "label": "♻️ Max trial subscriptions per account per HWID",
+        "description": "How many times one person may take a trial from the same device — counting expired and disabled ones. Closes the workaround where a second trial is taken on a fresh subscription with the same telegram_id linked to it: to every other check that is one account with one live trial. Ignores both the «trial → paid» upgrade and two different people sharing a tablet. 0 = disabled"
       },
       "violations_mobile_cgnat_buffer": {
         "label": "📱 Mobile CGNAT buffer (IPs)",
@@ -3596,8 +5512,28 @@
         "label": "🔕 Torrent notification cooldown (min)",
         "description": "Minimum interval between torrent notifications for the same user"
       },
+      "torrent_min_events": {
+        "label": "Event threshold for a violation",
+        "description": "How many torrent events must pile up for one user within half an hour before a violation is raised. Real exchange produces hundreds of events in minutes — single hits are nDPI noise. 1 raises a violation on the very first event"
+      },
+      "torrent_asn_whitelist": {
+        "label": "Not torrent, by address owner",
+        "description": "Comma-separated fragments of organisation names whose addresses are never treated as a violation. Game launchers ship updates over real BitTorrent (War Thunder among them), so the verdict on them is correct — only the counterpart differs. Leave empty to use the built-in list"
+      },
+      "torrent_min_peers": {
+        "label": "Distinct peers threshold (swarm)",
+        "description": "How many DIFFERENT addresses the exchange must span within half an hour. Torrent means a swarm of dozens of peers; events against one and the same address are what a long ordinary connection produces — antivirus traffic and game launchers were caught exactly this way. 1 disables the swarm check"
+      },
+      "torrent_min_events_per_peer": {
+        "label": "Events per address (exchange depth)",
+        "description": "How many events per address, on average, the exchange must show within half an hour. A torrent client keeps trading with the same peers for a long time, so it has several events per address; a game launcher or a DHT lookup touches each address once. 1 disables the check"
+      },
+      "violation_recap_days": {
+        "label": "Violation history window (days)",
+        "description": "The period used to count a user's violations for the repeat-offender badge and the history block. Annulled ones are shown separately — you see both how often the person was flagged and how much of that turned out to be a detector error"
+      },
       "traffic_rate_enabled": {
-        "label": "📈 Traffic rate monitor",
+        "label": "📈 Traffic usage monitor",
         "description": "Tracks abnormally high traffic consumption over a period"
       },
       "traffic_rate_threshold_gb": {
@@ -3651,6 +5587,14 @@
       "mailserver_submission_enabled": {
         "label": "📤 SMTP Submission enabled",
         "description": "Enable SMTP Submission (port 587) for sending mail via login/password"
+      },
+      "mailserver_delivery_mode": {
+        "label": "📮 Outbound delivery",
+        "description": "direct — straight to the recipient MX (needs outbound port 25); brevo — via the Brevo HTTP API, no outbound SMTP ports needed"
+      },
+      "mailserver_brevo_api_key": {
+        "label": "🔑 Brevo: API key",
+        "description": "v3 key from Brevo → SMTP & API → API Keys. The sender domain must be authenticated in Brevo"
       },
       "mailserver_submission_port": {
         "label": "🔌 SMTP Submission port",
@@ -3724,9 +5668,417 @@
         "label": "🔄 Sync interval (hours)",
         "description": "How often to refresh blacklists from external URLs."
       },
+      "violations_ip_trial_guard_enabled": {
+        "label": "🌐 IP guard: repeated trials",
+        "description": "Spot addresses used for several trial subscriptions by different accounts. HWID is announced by the client itself and forged with a header, while an address comes from the provider and is harder to change. Service and carrier ranges are excluded"
+      },
+      "violations_ip_trial_accounts": {
+        "label": "🌐 Trial subscriptions per address",
+        "description": "How many distinct trial subscriptions may share one address without an alert. Only trials count: a home provider address covers a whole flat"
+      },
+      "violations_ip_trial_accounts_mobile": {
+        "label": "📱 Same for mobile addresses",
+        "description": "A separate threshold for mobile carrier addresses. CGNAT puts a whole district behind one address, so several people with trials there is ordinary"
+      },
+      "violations_ip_trial_window_days": {
+        "label": "🌐 Address lookup window (days)",
+        "description": "How far back connections are counted. Too wide a window picks up dynamic addresses that changed hands between subscribers"
+      },
+      "violations_ip_trial_repeat_hours": {
+        "label": "🌐 Silence per address (hours)",
+        "description": "How long to stay quiet about an address after reporting it"
+      },
+      "violations_ip_trial_interval_minutes": {
+        "label": "🌐 Address guard interval (min)",
+        "description": "How often addresses are re-checked. Heavier than the HWID guard: it groups connection history over the whole window"
+      },
+      "hwid_blacklist_guard_enabled": {
+        "label": "🛡️ HWID blacklist guard",
+        "description": "Periodically check whether a subscription came back to life for anyone seen on a blacklisted device, and disable it again. Blacklist blocking happens once, while a subscription can be revived afterwards — linking a telegram_id to an email-created one already did it. Entries set to «alert» are only reported, never disabled"
+      },
+      "hwid_blacklist_guard_interval_minutes": {
+        "label": "🛡️ HWID guard interval (min)",
+        "description": "How often the guard walks the HWID blacklist. A shorter interval means a shorter window for a revived subscription to stay usable"
+      },
       "user_blacklist_auto_block": {
         "label": "⚡ Auto-block",
         "description": "Automatically block blacklisted users via Panel API. When disabled — notification only."
+      },
+      "web_session_access_minutes": {
+        "label": "Access token lifetime (minutes)",
+        "description": "Lifetime of the web panel access token. Applies to new logins and refreshes. Recommended: 30-120 min"
+      },
+      "web_session_refresh_hours": {
+        "label": "Session lifetime (hours)",
+        "description": "Total session lifetime (refresh token). While it is valid the user stays signed in; after that a new login with 2FA is required. Recommended: 12-24h"
+      },
+      "finance_base_currency": {
+        "label": "Reporting currency",
+        "description": "Currency that aggregates are converted into (RUB, USD, EUR...)"
+      },
+      "finance_rates_auto_update": {
+        "label": "Auto-update exchange rates",
+        "description": "Refresh rates once a day (CBR, falling back to open.er-api.com). Manually edited rates are left alone"
+      },
+      "finance_reminders_enabled": {
+        "label": "Payment reminders",
+        "description": "Send notifications about upcoming and overdue payments to Telegram and the panel"
+      },
+      "finance_reminder_days": {
+        "label": "Remind this many days ahead",
+        "description": "Comma-separated list of days before the charge (for example 7,3,1). Overdue payments are always reminded about"
+      },
+      "finance_reminder_hour": {
+        "label": "Reminder hour",
+        "description": "Hour of the day (0–23) from which the daily reminders are sent. Both the hour and the day itself follow the panel time zone, not UTC"
+      },
+      "finance_autosync_enabled": {
+        "label": "Auto-sync hosting provider APIs",
+        "description": "Periodically pull balance and services from connected hosting provider APIs"
+      },
+      "finance_autosync_interval_hours": {
+        "label": "Auto-sync interval (hours)",
+        "description": "How often to poll provider APIs for balance, services and charge dates"
+      },
+      "finance_autosync_update_due_dates": {
+        "label": "Pull charge dates",
+        "description": "Update next_due_at from provider data, matching services by name within a provider"
+      },
+      "finance_bedolaga_deposits_enabled": {
+        "label": "Record Bedolaga top-ups",
+        "description": "Add balance top-ups from Bedolaga to income daily (P&L chart, monthly revenue). Do not combine with manual subscription revenue import — it would be counted twice"
+      },
+      "dns_creds_cloudflare": {
+        "label": "DNS: Cloudflare (encrypted)",
+        "description": "Managed on the DNS page, not here"
+      },
+      "dns_creds_timeweb": {
+        "label": "DNS: Timeweb Cloud (encrypted)",
+        "description": "Managed on the DNS page, not here"
+      },
+      "dns_creds_regru": {
+        "label": "DNS: reg.ru (encrypted)",
+        "description": "Managed on the DNS page, not here"
+      },
+      "dns_creds_selectel": {
+        "label": "DNS: Selectel (encrypted)",
+        "description": "Managed on the DNS page, not here"
+      },
+      "dns_creds_aeza": {
+        "label": "DNS: Aeza (encrypted)",
+        "description": "Managed on the DNS page, not here"
+      },
+      "bscheck_token": {
+        "label": "BS-Check: bschekbot token (encrypted)",
+        "description": "The bsk_live_ token (bsbord) used to test nodes through mobile carriers. Edited on the nodes page"
+      },
+      "reputation_ipinfo_token": {
+        "label": "Reputation: ipinfo.io token (encrypted)",
+        "description": "Managed on the BS-Check page"
+      },
+      "reputation_ipqs_token": {
+        "label": "Reputation: IPQualityScore token (encrypted)",
+        "description": "Managed on the BS-Check page"
+      },
+      "reputation_abuseipdb_token": {
+        "label": "Reputation: AbuseIPDB token (encrypted)",
+        "description": "Managed on the BS-Check page"
+      },
+      "oauth_google_client_id": {
+        "label": "OAuth: Google client_id",
+        "description": "Managed in the OAuth settings"
+      },
+      "oauth_google_client_secret": {
+        "label": "OAuth: Google secret (encrypted)",
+        "description": "Managed in the OAuth settings"
+      },
+      "oauth_github_client_id": {
+        "label": "OAuth: GitHub client_id",
+        "description": "Managed in the OAuth settings"
+      },
+      "oauth_github_client_secret": {
+        "label": "OAuth: GitHub secret (encrypted)",
+        "description": "Managed in the OAuth settings"
+      },
+      "oauth_oidc_client_id": {
+        "label": "OAuth: OIDC client_id",
+        "description": "Managed in the OAuth settings"
+      },
+      "oauth_oidc_client_secret": {
+        "label": "OAuth: OIDC secret (encrypted)",
+        "description": "Managed in the OAuth settings"
+      },
+      "oauth_oidc_issuer": {
+        "label": "OAuth: OIDC issuer URL",
+        "description": "Managed in the OAuth settings"
+      },
+      "oauth_oidc_name": {
+        "label": "OAuth: OIDC button label",
+        "description": "Managed in the OAuth settings"
+      },
+      "backup_auto_enabled": {
+        "label": "Scheduled backup",
+        "description": "Create a database backup automatically on a schedule"
+      },
+      "backup_auto_time": {
+        "label": "Backup time",
+        "description": "Time of the daily backup (HH:MM, panel time zone)"
+      },
+      "backup_auto_telegram": {
+        "label": "Send to Telegram",
+        "description": "Send the created backup to Telegram (chat_id from the notification settings)"
+      },
+      "backup_auto_keep_count": {
+        "label": "Keep backups (count)",
+        "description": "How many recent automatic backups to keep"
+      },
+      "backup_auto_keep_days": {
+        "label": "Keep backups (days)",
+        "description": "Maximum age of automatic backups in days"
+      },
+      "backup_auto_interval_hours": {
+        "label": "Backup interval (hours)",
+        "description": "0 — once a day at the configured time; N>0 — every N hours starting from that time"
+      },
+      "backup_auto_config": {
+        "label": "Back up the config",
+        "description": "Store panel settings alongside the database backup"
+      },
+      "backup_deadman_hours": {
+        "label": "Alert if no backup for N hours",
+        "description": "Send an alert when there has been no successful backup for longer than N hours (0 = off)"
+      },
+      "violations_hwid_max_per_account": {
+        "label": "Max subscriptions per account on one HWID",
+        "description": "How many panel UUIDs (subscriptions) of a single telegram_id are allowed on one HWID. Guards against multi-plan abuse. 0 = unlimited"
+      },
+      "violation_check_cooldown_minutes": {
+        "label": "Check cooldown (min)",
+        "description": "Minimum interval between repeated detector checks of the same user (load throttling). Not the same as the notification cooldown"
+      },
+      "violation_retention_days": {
+        "label": "Violation retention (days)",
+        "description": "How many days violation records are kept before automatic cleanup"
+      },
+      "connections_retention_days": {
+        "label": "Connection retention (days)",
+        "description": "How many days the user connection history is kept before automatic cleanup"
+      },
+      "ndpi_detection_enabled": {
+        "label": "Torrent detection via nDPI",
+        "description": "Xray only recognises BitTorrent by the plaintext handshake, so encrypted streams, DHT and uTP slip past. nDPI sees those too. Requires the nDPId daemon on the node: the setting is pushed to agents as a command, no .env editing needed"
+      },
+      "torrent_retention_days": {
+        "label": "Torrent event retention (days)",
+        "description": "How many days recorded torrent events are kept before automatic cleanup"
+      },
+      "throttle_enabled": {
+        "label": "Speed throttling",
+        "description": "Allow the soft block — cut a violator's speed instead of cutting them off entirely. Requires agent 1.7.0+ on the nodes; with agent 1.9.0 the node shaper does it, in both directions"
+      },
+      "throttle_default_kbit": {
+        "label": "Default speed (kbit/s)",
+        "description": "How hard to throttle when no speed is given. 0 or empty means no limit: the bot button and automatic actions throttle nothing. At 1024 sites and messengers still work while video and torrents do not: the person notices the internet is odd and comes to sort it out instead of silently losing access"
+      },
+      "throttle_default_hours": {
+        "label": "Default throttle duration (h)",
+        "description": "How many hours before the throttle lifts itself when no expiry is given. 0 keeps it until lifted by hand"
+      },
+      "throttle_squad_uuid": {
+        "label": "Reserve squad for violators",
+        "description": "UUID of the internal squad to move a punished user into on top of the throttle. Previous squads are remembered and restored when the throttle is lifted. Empty — leave squads alone and only cut the speed"
+      },
+      "violation_auto_soft_throttle": {
+        "label": "Throttle speed automatically",
+        "description": "Cut the speed as soon as the detector recommends a manual review (score 65-80). The measure is reversible and keeps the person online, but it is off by default: the call on punishment stays with the administrator"
+      },
+      "violations_hwid_scan_interval_minutes": {
+        "label": "HWID scan interval (min)",
+        "description": "How often offline users sharing a HWID are checked for cross-account abuse (the batch detector only sees users who are online)"
+      },
+      "mailserver_tls_cert_path": {
+        "label": "TLS certificate path",
+        "description": "Certificate for STARTTLS on the mail ports. Empty means a self-signed one is issued: enough for receiving mail, but mail clients on port 587 will complain"
+      },
+      "mailserver_tls_key_path": {
+        "label": "TLS key path",
+        "description": "Private key for the certificate above"
+      },
+      "mailserver_tls_hostname": {
+        "label": "Mail server hostname",
+        "description": "How the server introduces itself over SMTP and what the certificate is issued for. Should match the PTR record of the IP. Empty means mail.<first domain>"
+      },
+      "mailserver_submission_require_tls": {
+        "label": "Require TLS on port 587",
+        "description": "Refuse logins over an unencrypted connection. Clients from private networks (10.x, 192.168.x, 100.64.x such as Netbird) are exempt: that traffic is already inside a tunnel. Only effective once a certificate exists"
+      },
+      "mailserver_spam_threshold": {
+        "label": "Spam threshold",
+        "description": "Score at which a message is marked suspicious. 5 points means the domain published a DMARC policy and the message failed it"
+      },
+      "mailserver_reject_spam": {
+        "label": "Reject suspicious messages",
+        "description": "Refuse messages that reach the threshold at reception. When off, the message is accepted but flagged in the list"
+      },
+      "mailserver_inbox_retention_days": {
+        "label": "Keep inbound mail, days",
+        "description": "After how many days received messages are deleted. 0 = keep forever"
+      },
+      "mailserver_queue_retention_days": {
+        "label": "Keep sending history, days",
+        "description": "After how many days sent and rejected messages leave the queue. Messages still waiting to be sent are untouched. 0 = keep forever"
+      },
+      "mailserver_notify_new_mail": {
+        "label": "Notify about new mail",
+        "description": "Send a notification when a message arrives, excluding service mail: bounces, unsubscribes and DMARC reports"
+      },
+      "violation_dedup_window_hours": {
+        "label": "Record deduplication window (hours)",
+        "description": "While a user has an unresolved violation newer than this window, repeated detections do not create a new record unless the score is higher. 0 disables deduplication"
+      },
+      "violation_auto_hard_block": {
+        "label": "Auto-block on hard_block",
+        "description": "Disable the user through the Panel API when the detector recommends a hard block. When off, only a notification and a record are produced"
+      },
+      "attack_detect_enabled": {
+        "label": "Node attack detection",
+        "description": "Watch node network metrics and warn when a node is under attack. Requires agent 1.3.0 or newer"
+      },
+      "attack_pps_ratio": {
+        "label": "Packet threshold (x normal)",
+        "description": "How many times the inbound packet rate must exceed the usual level for this node. Below 3 you will get false alarms on evening peaks"
+      },
+      "attack_bps_ratio": {
+        "label": "Traffic threshold (x normal)",
+        "description": "The same for inbound traffic volume — catches attacks made of large packets"
+      },
+      "attack_min_pps": {
+        "label": "Minimum packets/s to alert",
+        "description": "Below this a spike is ignored: on an idle night-time node a tenfold rise is just noise"
+      },
+      "attack_min_bps": {
+        "label": "Minimum bytes/s to alert",
+        "description": "The same for volume. The default 12,500,000 is 100 Mbit/s"
+      },
+      "attack_min_samples": {
+        "label": "Samples for the baseline",
+        "description": "How many samples to collect before trusting the usual level of a node. Until then the detector stays quiet"
+      },
+      "attack_small_packet_bytes": {
+        "label": "Small packet, bytes",
+        "description": "An average packet size below this is treated as a sign of flooding: useful traffic is made of bigger packets"
+      },
+      "support_media_cache_enabled": {
+        "label": "Support: attachment cache",
+        "description": "Keep downloaded attachments on disk so an old ticket does not pull them from the bot again"
+      },
+      "support_media_cache_days": {
+        "label": "Support: attachment retention (days)",
+        "description": "How long a downloaded attachment stays on disk; opening an older ticket downloads it again"
+      },
+      "support_media_cache_max_mb": {
+        "label": "Support: attachment cache limit (MB)",
+        "description": "Once the cache grows past this, the oldest files go first"
+      },
+      "support_sla_enabled": {
+        "label": "Support: response deadline",
+        "description": "The \"late\" queue, the coloured waiting time and the breach alerts"
+      },
+      "support_sla_minutes": {
+        "label": "Support: first response deadline",
+        "description": "After how many minutes of waiting a ticket counts as late"
+      },
+      "support_alerts_enabled": {
+        "label": "Support: alerts",
+        "description": "Notify about new tickets and about a missed first response"
+      },
+      "support_alert_new_ticket": {
+        "label": "Support: new ticket alert",
+        "description": "Send a notification as soon as a customer opens a ticket"
+      },
+      "support_auto_reply_enabled": {
+        "label": "Support: auto-reply during quiet hours",
+        "description": "Answer the customer while the operator is asleep. One reply per ticket; the waiting time and the first-response metric ignore it"
+      },
+      "support_auto_reply_text": {
+        "label": "Support: auto-reply text",
+        "description": "{id} inserts the ticket number, {until} the hour the operator is back. Keep it honest: promising an answer within the hour at night is worse than silence"
+      },
+      "support_quiet_hours_start": {
+        "label": "Support: quiet hours from",
+        "description": "Time as HH:MM, when the operator is already away"
+      },
+      "support_quiet_hours_end": {
+        "label": "Support: quiet hours until",
+        "description": "Time as HH:MM, when the operator is back"
+      },
+      "support_quiet_hours_tz": {
+        "label": "Support: quiet hours time zone",
+        "description": "Own IANA zone for quiet hours, for example Europe/Moscow. Empty — the panel time zone"
+      },
+      "backup_s3_endpoint": {
+        "label": "S3: endpoint",
+        "description": "For example https://s3.timeweb.cloud or https://s3.storage.selcloud.ru"
+      },
+      "backup_s3_bucket": {
+        "label": "S3: bucket",
+        "description": "Name of the bucket the backup files go to"
+      },
+      "backup_s3_region": {
+        "label": "S3: region",
+        "description": "Most S3-compatible providers accept any value here"
+      },
+      "backup_s3_prefix": {
+        "label": "S3: folder",
+        "description": "Key prefix inside the bucket, for example panel-backups"
+      },
+      "backup_s3_path_style": {
+        "label": "S3: path-style addressing",
+        "description": "Turn on when the provider does not serve bucket.endpoint virtual hosts"
+      },
+      "backup_s3_auto_upload": {
+        "label": "S3: upload automatically",
+        "description": "Send every fresh backup to the storage right after it is created"
+      },
+      "backup_s3_keep_count": {
+        "label": "S3: files to keep",
+        "description": "Uploads beyond this count are removed from the bucket, oldest first"
+      },
+      "backup_s3_creds": {
+        "label": "S3: access keys",
+        "description": "Access key and secret of the storage"
+      },
+      "metrics_retention_days": {
+        "label": "Node metrics retention (days)",
+        "description": "How long per-node metrics are kept before cleanup"
+      },
+      "notifications_topic_support": {
+        "label": "Topic: Support",
+        "description": "Topic id for tickets: new ticket, customer reply, missed deadline (empty falls back to the service topic)"
+      },
+      "support_alert_new_message": {
+        "label": "Support: customer reply alert",
+        "description": "Send a notification when a customer writes into an already open ticket"
+      },
+      "notifications_support_enabled": {
+        "label": "Notifications: Support",
+        "description": "Send ticket messages to Telegram"
+      },
+      "violations_warn_on_action": {
+        "label": "Violations: warn the customer on action",
+        "description": "When a customer is blocked or throttled — manually or automatically — send them an explanation, otherwise they come to support with \"nothing works\""
+      },
+      "audit_retention_days": {
+        "label": "Audit log retention (days)",
+        "description": "How many days audit log records are kept. 0 — forever"
+      },
+      "notifications_retention_days": {
+        "label": "Notification retention (days)",
+        "description": "How many days notifications and the alert trigger log are kept"
+      },
+      "violations_hard_block_simultaneous_excess": {
+        "label": "🚫 Hard block: sources above the device limit",
+        "description": "Hard block when simultaneous sources exceed the user's device limit by more than this number: with 5 and a limit of 1 — from 7 sources, with a limit of 3 — from 9. The sources must also exceed the threshold with network-switch and CGNAT buffers. Does not apply to unlimited users (limit 0). 0 = disabled"
       }
     },
     "inDb": "In DB",
@@ -3746,7 +6098,40 @@
       "hint": "Settings are applied instantly after changes.",
       "applyNote": "Settings are applied instantly after changes. To reset, hover over a setting and click X.",
       "inDb": "{{count}} in DB"
-    }
+    },
+    "diagnostics": {
+      "title": "Diagnostics snapshot",
+      "description": "A few minutes of snapshots at random intervals: host, database, online, both processes and their caches. Read-only. The file holds a “what grew” summary and every snapshot.",
+      "take": "Collect data (3 min)",
+      "rss": "Process memory",
+      "tasks": "Asyncio tasks",
+      "cache": "Cache",
+      "items": "Entries",
+      "size": "Size",
+      "downloadJson": "Collect & download JSON",
+      "downloadTxt": "Collect & download TXT",
+      "downloadHint": "Download buttons collect a series first when no result is ready. JSON has every snapshot and the summary, TXT has the summary and the first/last snapshots.",
+      "host": "Host",
+      "hostMem": "Memory available",
+      "online": "Online",
+      "perHour": "per hour",
+      "db": "Database",
+      "users": "users",
+      "nodes": "nodes",
+      "dbConns": "DB connections",
+      "active": "active",
+      "waitingLock": "waiting for lock",
+      "longest": "longest",
+      "peak": "peak",
+      "queue": "Violation queue",
+      "lastDrain": "last drain",
+      "tasksDropped": "tasks dropped",
+      "collecting": "Collecting data, please wait…",
+      "stop": "Stop",
+      "progress": "Snapshots: {{taken}} · {{elapsed}} s of {{total}}",
+      "lastSeries": "Last run: {{taken}} snapshots over {{elapsed}} s — files ready to download"
+    },
+    "fromBrowser": "From browser"
   },
   "notifications": {
     "title": "Notifications",
@@ -3757,6 +6142,12 @@
     "viewAll": "View all notifications",
     "deleteOld": "Delete old",
     "oldDeleted": "Old notifications deleted",
+    "deleteOldConfirmTitle": "Delete old notifications?",
+    "deleteOldConfirmDesc": "All notifications older than 30 days will be deleted, including unread ones. This cannot be undone.",
+    "deleteRead": "Clear read",
+    "readDeleted": "Read notifications deleted: {{count}}",
+    "deleteReadConfirmTitle": "Delete all read notifications?",
+    "deleteReadConfirmDesc": "All read notifications will be deleted regardless of age. Unread ones are kept. This cannot be undone.",
     "tabs": {
       "notifications": "Notifications",
       "alertRules": "Alert Rules",
@@ -3909,6 +6300,16 @@
       "activateError": "Failed to activate template",
       "active": "Active",
       "description": "Description"
+    },
+    "alertsMoved": "Threshold alerts (CPU, memory, disk, node offline) are now automation rules.",
+    "alertsMovedLink": "Open automations",
+    "dnd": {
+      "title": "Do not disturb",
+      "hint": "During this window Telegram, email and webhooks stay silent except for critical ones; the bell keeps collecting as usual. Time zone: {{tz}}.",
+      "from": "From",
+      "to": "To",
+      "saved": "Saved",
+      "off": "Turn off"
     }
   },
   "mailServer": {
@@ -3919,6 +6320,8 @@
       "queue": "Queue",
       "inbox": "Inbox",
       "compose": "Compose",
+      "suppression": "Blocklist",
+      "dmarc": "DMARC",
       "credentials": "Credentials"
     },
     "addDomain": "Add Domain",
@@ -3984,6 +6387,55 @@
     "domainLimitInherit": "inherits the global limit",
     "domainLimitHint": "0 = inherit the global limit from settings",
     "limitUpdated": "Domain limit updated",
+    "searchPlaceholder": "Search messages…",
+    "filters": {
+      "all": "All",
+      "unread": "Unread",
+      "spam": "Suspicious",
+      "attachments": "With attachments"
+    },
+    "auth": {
+      "verified": "verified",
+      "suspicious": "suspicious",
+      "failedHint": "The message failed authentication checks — the sender may be forged"
+    },
+    "attachments": "Attachments",
+    "reply": "Reply",
+    "replyTo": "Reply to {{address}}",
+    "replyPlaceholder": "Your reply…",
+    "replyQuoted": "The original message will be quoted",
+    "replySent": "Reply queued for delivery",
+    "suppression": {
+      "add": "Add",
+      "added": "Address added to the blocklist",
+      "addPlaceholder": "address@example.com",
+      "removed": "Address removed from the blocklist",
+      "searchPlaceholder": "Search by address…",
+      "empty": "The blocklist is empty",
+      "emptyHint": "Addresses land here after hard delivery failures and unsubscribes — adding them by hand is rarely needed",
+      "removeTitle": "Remove from blocklist",
+      "removeConfirm": "Mail to this address will be sent again. Continue?",
+      "expiresAt": "expires {{date}}",
+      "reasons": {
+        "hard_bounce": "address does not exist",
+        "soft_bounce": "temporary failure",
+        "unsubscribe": "unsubscribed",
+        "complaint": "complaint",
+        "manual": "manual"
+      }
+    },
+    "dmarc": {
+      "empty": "No reports yet",
+      "emptyHint": "Mail providers send them daily to the address in your _dmarc DNS record — the first one arrives within a day of setup",
+      "period": "last {{days}} days",
+      "reports": "Reports",
+      "messages": "Messages",
+      "passed": "Passed",
+      "failed": "Failed",
+      "failingSources": "Unsigned senders",
+      "failingSourcesHint": "Mail sent as your domains that passed neither SPF nor DKIM. This is where you see both outside spoofing and your own service that forgot to sign",
+      "reportList": "Received reports"
+    },
     "credentials": {
       "title": "SMTP Credentials",
       "subtitle": "Manage logins for sending emails via SMTP Submission (port 587)",
@@ -4024,12 +6476,14 @@
     "en": "English"
   },
   "resources": {
-    "title": "Resources",
-    "subtitle": "Manage templates, snippets and config profiles",
+    "title": "RW Resources",
+    "subtitle": "Panel configuration: hosts, templates, snippets, profiles and squads",
     "tabs": {
+      "hosts": "Hosts",
       "templates": "Templates",
       "snippets": "Snippets",
-      "profiles": "Config Profiles"
+      "profiles": "Config Profiles",
+      "squads": "Squads"
     },
     "templates": {
       "description": "VPN subscription config templates",
@@ -4158,20 +6612,62 @@
           "dns": "DNS"
         },
         "items": {
-          "freedomDirect": { "label": "Freedom (direct)", "desc": "Direct egress, tag: direct" },
-          "blackhole": { "label": "Blackhole (block)", "desc": "Traffic sink, tag: block" },
-          "dnsOut": { "label": "DNS outbound", "desc": "DNS query handler, tag: dns-out" },
-          "warp": { "label": "WARP (WireGuard)", "desc": "Cloudflare WARP; fill secretKey/address" },
-          "fragment": { "label": "Freedom + fragment", "desc": "TLS-hello fragmentation vs DPI" },
-          "vlessReality": { "label": "VLESS + Reality", "desc": "Selfsteal inbound; set target/serverNames/key" },
-          "ss2022": { "label": "Shadowsocks 2022", "desc": "2022-blake3; fill password" },
-          "dokodemoDns": { "label": "Dokodemo (DNS)", "desc": "DNS intercept to 1.1.1.1" },
-          "blockTorrent": { "label": "Block BitTorrent", "desc": "Cut torrent → block" },
-          "blockAds": { "label": "Block ads", "desc": "geosite:category-ads-all → block" },
-          "blockPrivate": { "label": "Block private IP", "desc": "geoip:private → block" },
-          "openaiWarp": { "label": "OpenAI → WARP", "desc": "geosite:openai via WARP" },
-          "googleWarp": { "label": "Google → WARP", "desc": "geosite:google via WARP" },
-          "dnsBasic": { "label": "Basic DNS", "desc": "servers 1.1.1.1/8.8.8.8, UseIP" }
+          "freedomDirect": {
+            "label": "Freedom (direct)",
+            "desc": "Direct egress, tag: direct"
+          },
+          "blackhole": {
+            "label": "Blackhole (block)",
+            "desc": "Traffic sink, tag: block"
+          },
+          "dnsOut": {
+            "label": "DNS outbound",
+            "desc": "DNS query handler, tag: dns-out"
+          },
+          "warp": {
+            "label": "WARP (WireGuard)",
+            "desc": "Cloudflare WARP; fill secretKey/address"
+          },
+          "fragment": {
+            "label": "Freedom + fragment",
+            "desc": "TLS-hello fragmentation vs DPI"
+          },
+          "vlessReality": {
+            "label": "VLESS + Reality",
+            "desc": "Selfsteal inbound; set target/serverNames/key"
+          },
+          "ss2022": {
+            "label": "Shadowsocks 2022",
+            "desc": "2022-blake3; fill password"
+          },
+          "dokodemoDns": {
+            "label": "Dokodemo (DNS)",
+            "desc": "DNS intercept to 1.1.1.1"
+          },
+          "blockTorrent": {
+            "label": "Block BitTorrent",
+            "desc": "Cut torrent → block"
+          },
+          "blockAds": {
+            "label": "Block ads",
+            "desc": "geosite:category-ads-all → block"
+          },
+          "blockPrivate": {
+            "label": "Block private IP",
+            "desc": "geoip:private → block"
+          },
+          "openaiWarp": {
+            "label": "OpenAI → WARP",
+            "desc": "geosite:openai via WARP"
+          },
+          "googleWarp": {
+            "label": "Google → WARP",
+            "desc": "geosite:google via WARP"
+          },
+          "dnsBasic": {
+            "label": "Basic DNS",
+            "desc": "servers 1.1.1.1/8.8.8.8, UseIP"
+          }
         }
       }
     },
@@ -4179,6 +6675,21 @@
     "uuid": "UUID:"
   },
   "bscheck": {
+    "upstreamErrorTitle": "bschekbot unavailable",
+    "upstreamError": "bschekbot: {{error}}",
+    "dpiShort": {
+      "on": "Whitelist only",
+      "any": "Any",
+      "off": "Without whitelist"
+    },
+    "bsOffWarn": "Mode «without whitelist»: units with the whitelist off are used — shows the target on a channel with no operator filter.",
+    "cancelScan": "Stop",
+    "cancelVless": "Stop",
+    "scanCancelled": "Scan stopped: {{done}} of {{total}} addresses checked, billed proportionally",
+    "vlessCancelled": "Test stopped, {{refunded}} credits refunded",
+    "coreAuto": "Auto",
+    "usedCore": "core: {{core}}",
+    "coreRequested": "requested: {{core}}",
     "title": "BS-Check",
     "subtitle": "Test nodes through RU operators — does the IP pass whitelists / DPI (bschekbot)",
     "connectTitle": "Connect bschekbot",
@@ -4203,8 +6714,8 @@
     "operators": "Operators",
     "operatorsHint": "Empty = all available. ⚠ — operator without BS (result misleading)",
     "lockBs": "BS only",
-    "lockBsHint": "Probe only operators with whitelists on (DPI_ON). Those with BS currently off are skipped — their result is misleading.",
-    "bsAnyWarn": "\"No-BS\" mode: probes also go through operators without whitelists — misleading result, wasted credits.",
+    "lockBsHint": "Probe only units with the whitelist on. Those with it currently off are skipped — their result is misleading.",
+    "bsAnyWarn": "Mode «any»: both units with the whitelist and without it are probed. More checks — bigger charge.",
     "bsOff": "BS off",
     "bsOffCount": "Off now: {{count}}",
     "refreshOps": "Status",
@@ -4336,7 +6847,7 @@
   },
   "dns": {
     "title": "DNS",
-    "subtitle": "Manage DNS zone records (Cloudflare, Timeweb, reg.ru) from the admin",
+    "subtitle": "Manage DNS zone records from the admin: Cloudflare, Timeweb, reg.ru, Selectel, Aeza, Amazon Route 53, Porkbun",
     "connectTitle": "Connect {{provider}}",
     "connect": "Connect",
     "disconnect": "Disconnect",
@@ -4420,7 +6931,8 @@
       "noNode": "No node",
       "nextDue": "Next payment",
       "paymentDate": "Payment date",
-      "url": "Dashboard URL"
+      "url": "Dashboard URL",
+      "comment": "Comment"
     },
     "recurringExpense": "Recurring expenses",
     "recurringIncome": "Recurring income",
@@ -4442,6 +6954,7 @@
     "dueToday": "today",
     "inDays": "in {{count}}d",
     "overdueDays": "overdue {{count}}d",
+    "expectedAgo": "expected {{count}}d ago",
     "addItem": "Add item",
     "editItem": "Edit item",
     "noItems": "No items yet",
@@ -4454,10 +6967,14 @@
     "cycleSkipped": "Cycle skipped",
     "deleteItemTitle": "Delete item?",
     "deleteItemDesc": "The item is removed; its payment history is kept.",
-    "ratesHint": "Rates to RUB. Auto from CBR; manually edited rates are not overwritten.",
+    "ratesHint": "Rates to RUB. Auto from CBR; manually edited rates are not overwritten until you press “Auto”.",
     "refreshRates": "Refresh rates",
     "ratesUpdated": "Rates updated: {{count}}",
     "manual": "manual",
+    "resetToAuto": "Auto",
+    "resetToAutoHint": "Drop the manual rate and update it from the external source again",
+    "rateAutoRestored": "{{currency}} rate is updated automatically again",
+    "rateAutoNotFetched": "Manual {{currency}} rate cleared, but a fresh one could not be fetched — it will update on the next auto refresh",
     "importPanel": "Import from panel",
     "importDone": "Imported: {{providers}} providers, {{items}} items, {{payments}} payments",
     "importError": "Panel import failed",
@@ -4582,15 +7099,44 @@
       "once": "one-time",
       "days": "/{{count}}d",
       "months": "/{{count}}mo"
+    },
+    "range": {
+      "all": "All time",
+      "thisMonth": "This month",
+      "prevMonth": "Last month",
+      "last90": "90 days",
+      "custom": "Custom range",
+      "from": "From",
+      "to": "To"
+    },
+    "addPayment": "Add operation",
+    "paymentAdded": "Operation added",
+    "paymentNamePh": "e.g. server payment for March",
+    "editPayment": "Edit operation",
+    "paymentUpdated": "Operation updated",
+    "deletePaymentTitle": "Delete operation?",
+    "deletePaymentDesc": "The operation disappears from history and summary. This cannot be undone.",
+    "cat": {
+      "manage": "Categories",
+      "title": "Expense and income categories",
+      "hint": "Categories group items in the overview and the expense breakdown. System categories can be renamed but not deleted.",
+      "namePh": "Category name",
+      "iconPh": "emoji",
+      "rename": "Rename",
+      "system": "system",
+      "systemHint": "System categories cannot be deleted",
+      "exists": "Category already exists",
+      "empty": "No categories yet",
+      "deleteTitle": "Delete category?",
+      "deleteDesc": "Items in this category are kept but become uncategorized."
     }
   },
   "reports": {
     "title": "Reports",
-    "subtitle": "Violation reports and ASN database management",
+    "subtitle": "Daily, weekly and monthly violation summaries",
     "tabs": {
       "reports": "Violation Reports",
-      "schedule": "Schedule",
-      "asn": "ASN Database"
+      "schedule": "Schedule"
     },
     "schedule": {
       "globalEnabled": "Report scheduling enabled",
@@ -4598,7 +7144,7 @@
       "daily": "Daily",
       "weekly": "Weekly",
       "monthly": "Monthly",
-      "time": "Time (UTC)",
+      "time": "Time ({{zone}})",
       "dayOfWeek": "Day of week",
       "dayOfMonth": "Day of month",
       "monday": "Monday",
@@ -4607,44 +7153,55 @@
       "thursday": "Thursday",
       "friday": "Friday",
       "saturday": "Saturday",
-      "sunday": "Sunday"
+      "sunday": "Sunday",
+      "noPermission": "The schedule lives in settings — the \"Settings: view\" permission is required."
     },
     "filterAll": "All types",
-    "filterDaily": "Daily",
-    "filterWeekly": "Weekly",
-    "filterMonthly": "Monthly",
     "generate": "Generate",
     "generating": "Generating...",
     "generated": "Report generated successfully",
     "generateError": "Failed to generate report",
     "generateTitle": "Generate Report",
-    "generateDescription": "Generate a new violation report for the selected period",
+    "generateDescription": "A report for an existing period is recalculated — no duplicate is created.",
     "reportType": "Report Type",
     "empty": "No reports yet",
     "uniqueUsers": "Unique users",
     "topViolators": "Top Violators",
-    "score": "Score",
-    "violations": "violations",
     "byCountry": "By Country",
-    "byAsnType": "By ASN Type",
-    "asn": {
-      "description": "Russian ASN database synced from RIPE",
-      "sync": "Sync from RIPE",
-      "syncing": "Syncing...",
-      "syncSuccess": "Synced {{count}} ASN records",
-      "syncError": "Failed to sync ASN database",
-      "totalRecords": "Total Records",
-      "searchPlaceholder": "Search by organization name...",
-      "filterByType": "Filter by type",
-      "allTypes": "All types",
-      "searchHint": "Search by organization name or filter by provider type",
-      "noResults": "No ASN records found",
-      "orgName": "Organization",
-      "type": "Type",
-      "region": "Region",
-      "showingOf": "Showing {{shown}} of {{total}} records",
-      "header": "ASN"
-    }
+    "byAsnType": "By provider type",
+    "types": {
+      "daily": "Day",
+      "weekly": "Week",
+      "monthly": "Month"
+    },
+    "generatePeriod": {
+      "daily": "Yesterday",
+      "weekly": "Last week",
+      "monthly": "Last month"
+    },
+    "severity": {
+      "critical": "Critical",
+      "warning": "Warnings",
+      "monitor": "Monitor"
+    },
+    "violationsTotal": "violations",
+    "trendHint": "Previous period: {{prev}}",
+    "trendFromZero": "up from zero",
+    "noViolators": "No violators",
+    "violationsCount_one": "{{count}} violation",
+    "violationsCount_other": "{{count}} violations",
+    "maxScore": "Maximum score",
+    "byAction": "By recommended action",
+    "messageText": "Report text",
+    "sentAt": "Sent to Telegram {{time}}",
+    "notSent": "Not sent to Telegram",
+    "send": "Send to Telegram",
+    "sendAgain": "Send again",
+    "sent": "Report sent",
+    "sendError": "Failed to send the report",
+    "deleteTitle": "Delete report?",
+    "deleteDescription": "The report disappears from history. Violations stay; the report can be generated again.",
+    "scopedHint": "The top lists only your users; overall report figures cover everyone."
   },
   "errors": {
     "INVALID_AUTH_HEADER": "Invalid authorization header",
@@ -4656,11 +7213,16 @@
     "ADMIN_NOT_FOUND": "Administrator not found",
     "NOT_AN_ADMIN": "You are not an administrator",
     "INVALID_PASSWORD": "Invalid password",
+    "WEAK_PASSWORD": "Password does not meet the requirements: 8+ characters, lowercase and uppercase Latin letters, a digit and a special character, no Cyrillic",
     "PASSWORD_UPDATE_FAILED": "Failed to update password",
     "INVALID_USERNAME": "Invalid username",
     "FORBIDDEN": "Access denied",
     "EMAIL_NOT_CONFIGURED": "Email sending is not configured",
     "RESET_TOKEN_INVALID": "Invalid or expired password reset link",
+    "PASSKEY_DOMAIN_UNKNOWN": "Could not determine the panel address for passkeys. You can set it in Settings → Security",
+    "PASSKEY_CHALLENGE_EXPIRED": "The passkey request has expired, start again",
+    "PASSKEY_NOT_FOUND": "Passkey not found. Add it in settings",
+    "PASSKEY_VERIFICATION_FAILED": "Passkey verification failed: {{detail}}",
     "USERNAME_EXISTS": "Username already exists",
     "CANNOT_MODIFY_SELF": "Cannot modify your own account",
     "ADMIN_CREATE_FAILED": "Failed to create administrator",
@@ -4686,6 +7248,8 @@
     "HOST_ENABLE_FAILED": "Failed to enable host",
     "HOST_DISABLE_FAILED": "Failed to disable host",
     "VIOLATION_NOT_FOUND": "Violation not found",
+    "REPORT_NOT_FOUND": "Report not found",
+    "TELEGRAM_NOT_CONFIGURED": "Telegram notifications are not configured: set the bot token and chat",
     "VIOLATION_UPDATE_FAILED": "Failed to update violation",
     "WHITELIST_ADD_FAILED": "Failed to add to whitelist",
     "WHITELIST_USER_NOT_FOUND": "Whitelisted user not found",
@@ -4717,7 +7281,6 @@
     "NO_OUTBOUND_DOMAIN": "No outbound mail domain configured",
     "QUEUE_ITEM_NOT_FOUND": "Mail queue item not found",
     "MESSAGE_NOT_FOUND": "Mail message not found",
-    "REPORT_NOT_FOUND": "Report not found",
     "ASN_NOT_FOUND": "ASN record not found",
     "BACKUP_NOT_FOUND": "Backup file not found",
     "BACKUP_CREATE_FAILED": "Failed to create backup",
@@ -4758,7 +7321,12 @@
     "userCreateFailed": "Failed to create user",
     "userUpdateFailed": "Failed to update user",
     "userDeleteFailed": "Failed to delete user",
-    "tokenParseFailed": "Failed to parse token"
+    "tokenParseFailed": "Failed to parse token",
+    "API_KEY_NOT_FOUND": "API key not found",
+    "WEBHOOK_NOT_FOUND": "Webhook not found",
+    "SCOPE_NOT_ALLOWED": "You cannot grant an API key rights you do not have yourself",
+    "NOTICE_MARKUP_INVALID": "Telegram will not accept this markup — fix the spots highlighted in the editor",
+    "NOTICE_NO_CHANNEL": "A template needs at least one delivery channel"
   },
   "backup": {
     "title": "Backups",
@@ -4766,7 +7334,7 @@
     "schedule": {
       "title": "Automatic backup",
       "description": "Create a DB backup on schedule and optionally send it to Telegram",
-      "time": "Time (UTC)",
+      "time": "Time ({{zone}})",
       "sendTelegram": "Send to Telegram",
       "intervalHours": "Interval (hours)",
       "intervalHint": "0 — once a day at the time above; N>0 — starting there every N hours",
@@ -4775,7 +7343,37 @@
     "tabs": {
       "backups": "Backups",
       "import": "Import",
-      "history": "History"
+      "history": "History",
+      "storage": "Storage"
+    },
+    "s3": {
+      "title": "S3 storage",
+      "description": "Keep a copy of backups off the server in any S3-compatible storage: Amazon S3, MinIO, Selectel, Timeweb Cloud, Backblaze B2",
+      "endpoint": "Endpoint",
+      "bucket": "Bucket",
+      "region": "Region",
+      "prefix": "Folder in bucket",
+      "accessKey": "Access Key",
+      "secretKey": "Secret Key",
+      "notSet": "not set",
+      "pathStyle": "Path-style addressing",
+      "pathStyleHint": "Uses endpoint/bucket/key — required by MinIO and most regional providers",
+      "autoUpload": "Upload automatically",
+      "autoUploadHint": "Send every scheduled backup to the storage",
+      "keepCount": "Files to keep in bucket",
+      "keepCountHint": "Older files are removed after an automatic upload. 0 — keep everything",
+      "test": "Test connection",
+      "testOk": "Connection works, bucket \"{{bucket}}\" is reachable",
+      "testFailed": "Could not connect to the storage",
+      "clearKeys": "Remove keys",
+      "keysCleared": "Access keys removed",
+      "objects": "Files in storage",
+      "noObjects": "The bucket is empty",
+      "notConfigured": "Storage is not configured",
+      "objectDeleted": "File removed from storage",
+      "upload": "Upload to S3",
+      "uploaded": "File uploaded: {{key}}",
+      "uploadFailed": "Could not upload the file to the storage"
     },
     "files": "Backup Files",
     "noFiles": "No backup files yet",
@@ -4804,6 +7402,7 @@
     },
     "history": "Operation History",
     "noHistory": "No backup operations recorded",
+    "scheduled": "Scheduled",
     "importConfig": "Import Configuration",
     "noConfigFiles": "No config backup files available. Create a config backup first.",
     "importMissing": "Import Missing",
@@ -4928,15 +7527,44 @@
     "autoDisabled": "Auto-disabled after too many failed attempts",
     "signatureVersion": "Signature version",
     "signatureHint": "HMAC-SHA256 over the request body, included in the X-Signature header",
-    "webhookDescPlaceholder": "What does this webhook do?"
+    "webhookDescPlaceholder": "What does this webhook do?",
+    "limits": {
+      "title": "Restrictions",
+      "ips": "Allowed addresses",
+      "ipsHint": "IP or subnet, one per line. Empty — any address.",
+      "squads": "Only users of squads",
+      "tag": "Only users with tag",
+      "usersHint": "The key sees and changes only these users and creates new ones only there. Empty — all users.",
+      "ipsBadge": "IP: {{count}}",
+      "usersBadge": "Some users"
+    },
+    "requests": {
+      "title": "Key requests",
+      "empty": "No requests yet",
+      "time": "Time",
+      "request": "Request",
+      "status": "Status"
+    },
+    "prevValidUntil": "Old key until {{date}}",
+    "rotateGraceDesc": "A new key will be issued. How long should the old one keep working so the integration can switch over?",
+    "rotateNow": "Disable right away (leak)",
+    "rotateGraceHours_one": "{{count}} more hour",
+    "rotateGraceHours_other": "{{count}} more hours",
+    "allEvents": "All events",
+    "outcome": {
+      "all": "All responses",
+      "ok": "Successful",
+      "failed": "Failed"
+    },
+    "redeliver": "Redeliver",
+    "redelivered": "Redelivered ({{status}})",
+    "redeliverFailed": "Redelivery failed: {{error}}"
   },
   "forcePassword": {
     "title": "Password change required",
     "description": "Your password was set by an administrator. For security, please set your own password."
   },
   "squads": {
-    "title": "Squads",
-    "subtitle": "Manage internal and external squads for user grouping",
     "internal": "Internal",
     "external": "External",
     "createInternal": "Create Internal Squad",
@@ -5064,7 +7692,41 @@
       "refInvited": "Invited",
       "refEarnings": "Earnings",
       "refLevel": "Level",
-      "refList": "Invited users"
+      "refList": "Invited users",
+      "activity": {
+        "title": "Activity",
+        "empty": "No activity yet",
+        "filters": {
+          "all": "All",
+          "subscription": "Subscription",
+          "actions": "Actions",
+          "logins": "Logins"
+        },
+        "types": {
+          "transaction": "Payment",
+          "event": "Subscription event",
+          "promocode": "Promo code",
+          "coupon": "Coupon",
+          "ticket": "Ticket",
+          "wheel_spin": "Wheel spin",
+          "poll": "Poll",
+          "gift_sent": "Gift sent",
+          "gift_received": "Gift received",
+          "referral_earning": "Referral earning",
+          "withdrawal": "Withdrawal",
+          "cabinet_login": "Cabinet login",
+          "button_click": "Button click",
+          "cabinet_action": "Cabinet action",
+          "miniapp_action": "Mini app action"
+        }
+      },
+      "devicesResetAmbiguous": "Could not match exactly one panel user by Telegram ID — reset devices on the user page",
+      "addTraffic": "Add traffic",
+      "addDevices": "Add devices",
+      "addAmount": "Amount to add",
+      "trafficAdded": "Traffic added",
+      "devicesAdded": "Device limit increased",
+      "balancePlaceholder": "+100 or -50"
     },
     "trial": "Trial",
     "conversions": "Conversions",
@@ -5125,7 +7787,7 @@
       "inactive": "Inactive",
       "create": "New promo code",
       "edit": "Edit promo code",
-      "discountPercent": "Discount (%)",
+      "discountPercent": "Discount, %",
       "discountAmount": "Discount (fixed)",
       "inKopeks": "in kopeks",
       "bonusDays": "Bonus days",
@@ -5158,7 +7820,19 @@
       "typeBalance": "Balance bonus",
       "typeSubscription": "Subscription",
       "typeMixed": "Mixed",
-      "balanceBonus": "Bonus (kopeks)"
+      "balanceBonus": "Bonus (kopeks)",
+      "typeTrial": "Trial subscription",
+      "typeDiscount": "Discount",
+      "discountHours": "Valid for, hours",
+      "discountFor": "for {{hours}} h",
+      "types": {
+        "balance": "Balance",
+        "subscription_days": "Subscription days",
+        "balance_and_days": "Balance and days",
+        "trial_subscription": "Trial subscription",
+        "discount": "Discount",
+        "promo_group": "Promo group"
+      }
     },
     "marketing": {
       "title": "Marketing",
@@ -5221,9 +7895,54 @@
       "targetTrial": "Trial",
       "targetNoSub": "No subscription",
       "targetExpired": "Expired",
-      "targetExpiring": "Expiring"
+      "targetExpiring": "Expiring",
+      "startParameter": "Start parameter (deep link)",
+      "tariffId": "Tariff ID",
+      "tariffDays": "Tariff period, days",
+      "tariffIdHint": "ID from the Bedolaga cabinet; suggestions come from other campaigns",
+      "bonusTypes": {
+        "balance": "Balance",
+        "subscription": "Subscription",
+        "tariff": "Tariff",
+        "none": "—"
+      }
     },
-    "tg": "TG"
+    "tg": "TG",
+    "capabilities": {
+      "noActivity": "Bot v{{version}} does not provide the customer activity feed, so that section is hidden in the customer card. It appears after the bot is updated."
+    },
+    "events": {
+      "title": "Event feed",
+      "tooltip": "Purchases, renewals, top-ups, trials, promo codes and campaign visits from the bot, cabinet and mini app, newest first. Purchases, trials and promo codes from the cabinet and mini app are recorded by the bot only when admin notifications are enabled in Bedolaga (ADMIN_NOTIFICATIONS_ENABLED).",
+      "empty": "No events yet",
+      "error": "Failed to load events",
+      "more": "Show more",
+      "filters": {
+        "all": "All",
+        "payments": "Payments",
+        "trials": "Trials",
+        "promo": "Promo",
+        "campaigns": "Campaigns"
+      },
+      "types": {
+        "activation": "Trial started",
+        "purchase": "Subscription purchase",
+        "renewal": "Renewal",
+        "balance_topup": "Balance top-up",
+        "promocode_activation": "Promo code",
+        "promo_group_change": "Promo group change",
+        "referral_link_visit": "Campaign link visit",
+        "campaign_registration": "Campaign sign-up"
+      },
+      "details": {
+        "days": "{{count}} d",
+        "devices": "{{count}} dev.",
+        "fromTrial": "after trial",
+        "balance": "balance {{amount}}",
+        "returning": "existing customer",
+        "automatic": "automatic"
+      }
+    }
   },
   "notFound": {
     "title": "Page Not Found",
@@ -5304,49 +8023,109 @@
   },
   "adminPlugins": {
     "title": "Plugins",
-    "subtitle": "Manage paid add-ons: upload wheel, set license, uninstall.",
-    "refresh": "Refresh",
-    "install": "Install plugin",
-    "master_license": "Master key",
+    "subtitle": "Paid plugin store: purchase from the panel, install and quotas — no keys.",
+    "sync": "Sync",
+    "sync_ok": "Synced with the licensing server",
+    "redeem": "Enter code",
+    "upload": "Upload wheel",
     "restart": "Restart backend",
     "restart_started": "Restart in progress",
-    "restart_hint": "Restart the backend after any change to apply it.",
-    "empty": "No plugins installed. Upload a wheel from the vendor to start.",
-    "pending_wheel": "Wheel found but no license attached — provide a JWT via Install or Master key.",
-    "dir_label": "Plugins directory",
-    "update_license": "Update license",
-    "update_license_success": "License updated",
-    "uninstall_success": "Plugin removed",
-    "master_license_applied": "Applied to {{count}} plugins",
-    "license": {
-      "valid": "active",
-      "expired": "expired",
-      "missing": "missing",
-      "invalid": "invalid"
+    "restart_hint": "The installation takes effect after a backend restart.",
+    "copied": "Copied",
+    "catalog_empty": "The catalog is empty for now.",
+    "disconnect": "Disconnect",
+    "connect_ok": "Instance connected to the store",
+    "disconnect_ok": "Instance unlinked from the store",
+    "connect": {
+      "title": "Instance is not connected to the store",
+      "privacy": "The catalog is visible without connecting. Until you click Connect, the licensing server has no record of your instance — registration happens only on your action. Connecting is required to buy, start a trial, and activate plugins.",
+      "button": "Connect"
     },
-    "install_dialog": {
-      "title": "Install plugin",
-      "subtitle": "Upload the wheel file and paste the vendor-issued JWT. The plugin activates after a restart.",
-      "plugin_id": "Plugin ID",
-      "plugin_id_hint": "Same id the vendor uses (e.g. smart_support).",
-      "wheel": ".whl file",
-      "jwt": "License key (JWT)",
-      "submit": "Install"
+    "link": {
+      "registered": "Linked to the licensing server",
+      "not_registered": "Not linked to the licensing server",
+      "last_sync": "sync"
     },
-    "master_dialog": {
-      "title": "Master key",
-      "subtitle": "A single JWT can cover several plugins. Paste it and the panel will fan it out to every plugin it licenses.",
-      "jwt": "Bundle JWT",
+    "state": {
+      "none": "not purchased",
+      "active": "active",
+      "grace": "grace",
+      "expired": "expired"
+    },
+    "update_available": "update {{version}}",
+    "per_month": "mo",
+    "ai_calls_limit": "{{n}} AI calls / mo",
+    "data_sent": "What is sent to the cloud",
+    "paid_until": "Paid until",
+    "buy": "Buy",
+    "trial": "Try it",
+    "trial_ok": "Trial period activated",
+    "dev_channel_hint": "This instance is on the plugin's dev release channel: versions come from the dev branch",
+    "renew": "Renew",
+    "buy_topup": "Buy quota pack",
+    "sale_paused": "Temporarily unavailable",
+    "sale_paused_hint": "This plugin is not on sale right now. Paid subscriptions keep working.",
+    "install": "Install",
+    "update": "Update",
+    "install_ok": "Plugin installed",
+    "quota": {
+      "title": "AI call quota",
+      "topup": "+{{n}} topped up"
+    },
+    "extra_installed": "Installed outside the catalog",
+    "purchase": {
+      "title_sub": "Subscription: {{name}}",
+      "title_topup": "Quota pack: {{name}}",
+      "subtitle_sub": "Pick a duration — the order is paid with a USDT transfer.",
+      "subtitle_topup": "A pack of {{n}} AI calls. Never expires — spent after the base quota.",
+      "subtitle_pay": "Transfer the exact amount to the address of the chosen network — the order applies once confirmed.",
+      "months": "Duration, months",
+      "total": "Total",
+      "create": "Proceed to payment",
+      "network": "Network",
+      "address": "Address (USDT on TON)",
+      "address_in": "Address (USDT · {{network}})",
+      "amount": "Amount",
+      "memo": "Comment (memo)",
+      "memo_warning": "Always include the transfer comment — without it the payment cannot be matched to the order.",
+      "memo_unsupported": "This network does not carry a transfer comment. Send exactly the amount shown — the order is matched by amount and transfer time. Keep the order code in case you need to reach the panel developer.",
+      "expires": "Order valid until",
+      "i_paid": "I have paid",
+      "polling": "Waiting for payment confirmation…",
+      "manual_note": "Confirmation usually takes up to an hour. You can close this window — the purchase applies automatically.",
+      "paid_title": "Payment confirmed",
+      "paid_body": "The subscription is applied without a restart. If the plugin code is not installed yet, hit \"Install\" on the card.",
+      "expired_title": "Order expired",
+      "expired_body": "Create a new order. If you have already sent the payment, reach out to the panel developer."
+    },
+    "redeem_ok": "Code applied",
+    "redeem_dialog": {
+      "title": "Promo or transfer code",
+      "subtitle": "The only place where you type anything: a transfer code from another server or a promo code.",
+      "code": "Code",
       "submit": "Apply"
     },
-    "license_dialog": {
-      "title": "Update license: {{name}}",
-      "subtitle": "Paste a new JWT for this plugin.",
-      "submit": "Save"
+    "transfer": {
+      "open": "Move to another server",
+      "title": "Transfer subscriptions",
+      "subtitle": "Issues a one-time code to activate the subscriptions on a new server.",
+      "warning": "This server will be detached from the subscriptions immediately — paid plugins stop working here. The code is valid for 72 hours and is entered on the new server via \"Enter code\".",
+      "confirm": "Issue code",
+      "done_subtitle": "Enter this code on the new server (\"Enter code\").",
+      "code": "Transfer code",
+      "valid_until": "Valid until"
     },
+    "upload_ok": "Wheel uploaded",
+    "upload_dialog": {
+      "title": "Manual wheel upload",
+      "subtitle": "Fallback for air-gapped servers: install a wheel file directly. Activates after a restart.",
+      "wheel": ".whl file",
+      "submit": "Upload"
+    },
+    "uninstall_success": "Plugin removed",
     "uninstall_dialog": {
-      "title": "Remove plugin",
-      "subtitle": "Plugin \"{{name}}\" will be removed together with its license. This is irreversible. Continue?",
+      "title": "Remove plugin code",
+      "subtitle": "The \"{{name}}\" code will be removed from this server. The subscription stays — you can reinstall the plugin anytime. Continue?",
       "confirm": "Remove"
     },
     "restart_dialog": {
@@ -5355,22 +8134,194 @@
       "confirm": "Restart"
     },
     "errors": {
-      "upload_failed": "Failed to install plugin",
-      "master_failed": "Failed to apply master key",
-      "update_license_failed": "Failed to update license",
-      "uninstall_failed": "Failed to remove plugin",
-      "restart_failed": "Failed to restart backend"
-    }
+      "sync_failed": "Failed to sync with the licensing server",
+      "connect_failed": "Failed to connect to the store",
+      "disconnect_failed": "Failed to disconnect from the store",
+      "trial_failed": "Failed to activate the trial period",
+      "catalog_failed": "Catalog unavailable — the licensing server is not responding",
+      "purchase_failed": "Failed to create the order",
+      "install_failed": "Failed to install the plugin",
+      "redeem_failed": "Failed to apply the code",
+      "transfer_failed": "Failed to issue a transfer code",
+      "upload_failed": "Failed to upload the wheel",
+      "uninstall_failed": "Failed to remove the plugin",
+      "restart_failed": "Failed to restart backend",
+      "copy_failed": "Failed to copy",
+      "server_code": "Licensing server error: {{code}}"
+    },
+    "server_errors": {
+      "server_unreachable": "The licensing server is unreachable — try again later",
+      "panel_update_required": "This plugin needs a newer panel — update the panel first, then install the plugin",
+      "not_registered": "Instance is not registered — reload the store page",
+      "subscription_required": "An active subscription is required",
+      "quota_exceeded": "AI call quota exhausted — buy a top-up pack",
+      "trial_already_used": "Trial period already used on this instance",
+      "already_subscribed": "A subscription is already active — no trial needed",
+      "trial_disabled": "The trial period is currently disabled",
+      "sales_paused": "The plugin is off sale — purchase and trial are unavailable",
+      "order_not_found": "Order not found",
+      "nothing_to_transfer": "Nothing to transfer — no active subscriptions",
+      "transfer_to_self": "This code was issued by this very server",
+      "target_instance_not_clean": "This server already has subscriptions — transfer requires a clean instance",
+      "code_invalid": "Code not found or expired",
+      "unknown_tariff": "Unknown tariff — refresh the catalog",
+      "unknown_topup": "Unknown pack — refresh the catalog",
+      "wheel_not_found": "Wheel not found on the server",
+      "wheel_missing_on_server": "The wheel file is missing on the server — reach out to the panel developer",
+      "wheel_sha_mismatch": "Wheel checksum mismatch — installation aborted",
+      "invalid_wheel": "The file does not look like a valid wheel",
+      "pip_install_failed": "pip failed to install the package — check backend logs"
+    },
+    "free": "Free",
+    "free_hint": "no subscription needed",
+    "pick_paid": "Choose a paid plan",
+    "plan": "Plan"
   },
   "plugins": {
+    "billing": {
+      "grace": "The \"{{plugin}}\" subscription is in its grace period — renew to keep access.",
+      "expires_soon": "The \"{{plugin}}\" subscription expires {{date}}."
+    },
+    "license": {
+      "missing_title": "License not active",
+      "missing_body": "Subscribe to the plugin on the Plugins page to continue.",
+      "expired_title": "License expired",
+      "expired_body": "Renew your subscription to get the plugin working again."
+    },
+    "external": {
+      "loading": "Loading the plugin interface…",
+      "no_ui": "This plugin does not provide a page",
+      "failed": "Could not load the plugin interface"
+    },
+    "block_radar": {
+      "nav": "Block Radar",
+      "title": "Block Radar",
+      "subtitle": "Collective censorship detection across the panel network: operator × hoster × transport",
+      "settings_link": "Settings",
+      "open_title": "Active incidents",
+      "all_quiet": "The radar is quiet — no blocks detected on your links.",
+      "all_operators": "all operators",
+      "expiry_trial": "Trial",
+      "expiry_sub": "Subscription",
+      "expiry_days": "{{what}} ends in {{days}} days",
+      "expiry_tomorrow": "{{what}} ends tomorrow",
+      "expiry_today": "{{what}} ends today",
+      "expiry_over": "{{what}} has ended",
+      "expiry_hint": "After that, data collection and network-confirmed incidents stop. Renew on the Plugins page.",
+      "dips_title": "Online drops on nodes",
+      "dip_badge": "Online drop",
+      "self_badge": "Only you",
+      "self_title": "Your online dropped — your neighbours' did not",
+      "self_yours": "Yours now / usually",
+      "self_neighbours": "Neighbours ({{n}}) now / usually",
+      "self_hint": "Same operators, same hoster, same transport — so none of them is to blame. Check your own domain, node address and certificate.",
+      "dip_share": "Share / usual",
+      "dip_alive": "Node is connected — looks like a network issue or a blocked address.",
+      "dip_offline": "Node is offline — check the node itself first.",
+      "history_title": "History",
+      "hosters_title": "Hoster rating",
+      "hosters_pending": "Not enough data yet: a hoster enters the rating once at least {{panels}} panels watch it. Data is still building up for {{count}} hosters.",
+      "hosters_note": "Over {{days}} days. Only hosters watched by at least {{panels}} panels are listed — with fewer, a single outage skews everything.",
+      "hoster_mine": "yours",
+      "col_hoster": "Hoster",
+      "col_panels": "Panels",
+      "col_outages": "Outages",
+      "col_blocks": "Blocks",
+      "col_recovery": "Recovery",
+      "minutes": "{{count}} min",
+      "col_link": "Link",
+      "col_kind": "Kind",
+      "col_since": "Started",
+      "col_resolved": "Resolved",
+      "kind_block": "Block",
+      "kind_outage": "Operator outage",
+      "transport_mixed": "mixed transport",
+      "transport_other": "other transport",
+      "card_host": "Hoster",
+      "card_online": "Online / baseline",
+      "card_panels": "Panels",
+      "card_affected": "At risk",
+      "feedback_prompt": "Was it a block?",
+      "feedback_yes": "Yes, blocked",
+      "feedback_no": "False positive",
+      "feedback_marked_yes": "Marked: it was a block",
+      "feedback_marked_no": "Marked: false positive",
+      "feedback_hint": "Your answer goes to the panel network and tunes detector accuracy.",
+      "feedback_failed": "Could not save the mark",
+      "col_feedback": "Mark",
+      "status": {
+        "title": "Collector",
+        "never": "The collector has not completed a tick yet — data appears within a couple of minutes after install.",
+        "ok": "running",
+        "last_tick": "Last slice",
+        "cells": "Cells",
+        "links": "Links / zero",
+        "nodes": "Nodes in matrix",
+        "alerts_locked": "Subscription inactive: slices are sent, but network alerts are locked.",
+        "errors": {
+          "db_disconnected": "no DB",
+          "subscription_required": "no subscription",
+          "server_unreachable": "server unreachable",
+          "exception": "error"
+        }
+      },
+      "settings": {
+        "title": "Radar settings",
+        "back": "Back to radar",
+        "save": "Save",
+        "saved": "Settings saved",
+        "save_error": "Failed to save settings",
+        "fields": {
+          "notify_enabled": {
+            "label": "Notify about new incidents",
+            "help": "Telegram and in-app notifications for confirmed blocks and operator outages."
+          },
+          "notify_resolved": {
+            "label": "Notify when resolved",
+            "help": "A separate message when the link comes back to life."
+          },
+          "send_org_names": {
+            "label": "Send network names",
+            "help": "Public operator and hoster names (ASN names) in the anonymized slice — for readable alerts only."
+          },
+          "online_window_minutes": {
+            "label": "Slice window, min",
+            "help": "How many minutes count as \"online now\" (1–60). Usually no need to change."
+          },
+          "dip_enabled": {
+            "label": "Detect online drops",
+            "help": "Local rule: a node's share of total online collapses while the others hold. Works without the cloud."
+          },
+          "dip_notify_offline": {
+            "label": "Notify when the node is offline too",
+            "help": "A disconnected node is usually reported by the panel itself, so the radar stays quiet during planned reboots. The drop is still recorded."
+          }
+        }
+      },
+      "stat_links": "Routes watched",
+      "stat_links_hint": "a path «subscriber network → your site → protocol»; the radar learns a baseline for each",
+      "stat_armed": "{{count}} with enough users",
+      "stat_operators": "Subscriber networks",
+      "stat_operators_hint": "operators your users connect from",
+      "stat_sites": "Your sites",
+      "stat_sites_hint": "hosters where your nodes run",
+      "stat_network": "Panels in the network",
+      "stat_network_hint": "sharing observations; {{hosters}} hosters watched in total",
+      "sites_title": "Sites under watch",
+      "col_transport": "Protocol",
+      "col_online": "Online",
+      "col_norm": "Baseline",
+      "col_watchers": "Watchers",
+      "norm_pending": "collecting",
+      "only_you": "only you",
+      "pulse_title": "What the network sees in {{days}} days",
+      "pulse_calm": "The panel network has recorded no blocks in this period.",
+      "pulse_summary": "Blocks: {{blocks}}, hoster outages: {{outages}}. Sites affected: {{hosters}}.",
+      "pulse_note": "Data from the whole panel network — including sites you don't run. Handy when picking a new hoster.",
+      "col_last": "Last seen"
+    },
     "smart_support": {
       "nav": "Smart Support",
-      "license": {
-        "missing_title": "License not active",
-        "missing_body": "Install your Smart Support key in settings to continue.",
-        "expired_title": "License expired",
-        "expired_body": "Renew your subscription to use the debugger again."
-      },
       "search": {
         "title": "Smart Support — user lookup",
         "subtitle": "UUID, short_uuid, email, IP, Telegram ID or a chunk of the username — we'll find them.",
@@ -5391,9 +8342,11 @@
         "nodes_active": "active now",
         "nodes_online": "online",
         "nodes_offline": "offline",
-        "correlations_empty": "No correlations yet — the background worker isn't running or no patterns matched.",
+        "correlations_empty": "No mass incidents in the last few hours — neither on the user's nodes nor at their provider.",
         "correlations_affected": "affected: {{n}}",
         "correlations_window": "in the last {{minutes}} min",
+        "correlations_stale": "ended {{minutes}} min ago",
+        "correlations_active": "ongoing",
         "violations_empty": "No violations recorded in the last 14 days.",
         "sections": {
           "user": "Subscription & user",
@@ -5440,9 +8393,11 @@
             "switch_node": "Switch node",
             "extend_subscription": "Extend subscription",
             "reset_traffic": "Reset traffic",
-            "notify_update": "Notify about update"
+            "notify_update": "Notify about update",
+            "notify_battery_optimization": "Notify about battery optimization"
           }
-        }
+        },
+        "crumb": "Report"
       },
       "audit": {
         "title": "Audit log",
@@ -5512,6 +8467,10 @@
         "affected_by_cluster": {
           "title": "Mass incident",
           "detail": "User is part of an active incident cluster — several users affected at once."
+        },
+        "device_power_saving": {
+          "title": "Device firmware kills the VPN in background",
+          "detail": "Xiaomi, Huawei, Samsung and similar shells close background apps to save battery — the tunnel drops on its own."
         }
       },
       "settings": {
@@ -5532,30 +8491,24 @@
         },
         "ai": {
           "enabled": "Enable AI analysis in reports",
-          "chain": "Provider priority",
-          "chain_hint": "Comma-separated list. Allowed: gemini, groq, openrouter. When the first one runs out of free-tier limits, the request falls through to the next.",
-          "key_set": "key set",
-          "key_placeholder_set": "Enter a new key to replace it",
-          "key_placeholder_empty": "Enter API key",
-          "status_title": "Current provider status",
-          "status_ok": "available",
-          "status_cooldown": "paused {{seconds}}s",
-          "reset_cooldown": "reset",
-          "cooldown_reset": "Cooldowns cleared",
-          "providers": {
-            "gemini": {
-              "label": "Google Gemini",
-              "model_placeholder": "gemini-2.0-flash"
-            },
-            "groq": {
-              "label": "Groq",
-              "model_placeholder": "llama-3.3-70b-versatile"
-            },
-            "openrouter": {
-              "label": "OpenRouter",
-              "model_placeholder": "meta-llama/llama-3.3-70b-instruct:free"
-            }
-          }
+          "own_key_hint": "Analysis runs on your own provider key — no subscription needed. Without a key the report still works, just without the AI section.",
+          "no_keys_warning": "AI is on, but no key is set — there will be no analysis.",
+          "chain_hint": "Providers in order: if the first hits its limit, the next one is called",
+          "key": "API key",
+          "key_set": "key saved — enter a new one to replace",
+          "key_empty": "no key set",
+          "clear": "Clear",
+          "model": "Model",
+          "model_default": "default",
+          "move_up": "Move up the chain",
+          "move_down": "Move down the chain",
+          "state": {
+            "ready": "ready",
+            "no_key": "no key",
+            "cooldown": "paused {{n}}s"
+          },
+          "outage_lookup": "Check for outages at the client's ISP",
+          "outage_hint": "IODA (Georgia Tech/CAIDA), free and key-less: tells whether the subscriber's own network is down."
         },
         "fields": {
           "node_cpu_high": {
@@ -5619,6 +8572,51 @@
             "help": "Older clusters are not surfaced in reports even if still in DB."
           }
         }
+      },
+      "clients": {
+        "title": "Client reference",
+        "subtitle": "Current app versions and known bugs, shared by every panel. This is what the report compares the client version against.",
+        "back": "Back to search",
+        "queue": "Proposed changes",
+        "queue_empty": "No open proposals",
+        "decided": "Decided ({{n}})",
+        "reference": "Reference",
+        "reference_empty": "The reference is empty",
+        "propose": "Propose a change",
+        "propose_title": "Reference change",
+        "propose_hint": "Other panels will see the proposal and either confirm it or object. It reaches the reference after the server owner reviews it.",
+        "proposed": "Proposal sent",
+        "propose_failed": "Could not send the proposal",
+        "vote_failed": "Vote was not counted",
+        "send": "Send",
+        "app_id": "App identifier",
+        "app_id_hint": "How the app is detected from the User-Agent: Happ, v2rayNG, V2rayTun.",
+        "latest_version": "Current version",
+        "ambiguous_label": "Builds are numbered differently — don't compare versions",
+        "ambiguous": "version not compared",
+        "no_version": "version unknown",
+        "bug_title": "What breaks",
+        "version_min": "From version",
+        "version_max": "To version",
+        "workaround": "What helps",
+        "comment": "Comment",
+        "version": "version",
+        "issues": "bugs: {{n}}",
+        "fix_version": "Version",
+        "report_bug": "Bug",
+        "mine": "mine",
+        "agree": "Agree",
+        "disagree": "Disagree",
+        "agree_count": "agree: {{n}}",
+        "votes_hint": "How many panels confirmed the change",
+        "kind": {
+          "app": "app version",
+          "issue": "version bug"
+        },
+        "status": {
+          "accepted": "accepted",
+          "rejected": "rejected"
+        }
       }
     }
   },
@@ -5640,6 +8638,256 @@
     },
     "exportCsv": "Export CSV",
     "resetZoom": "Reset zoom",
-    "dragHint": "Drag across the chart to select a range"
+    "dragHint": "Drag across the chart to select a range",
+    "otherSeries": "Other ({{count}})",
+    "legendHint": "Click to hide, Alt-click to isolate",
+    "showAll": "Show all",
+    "seriesTrimmed": "Showing {{shown}} of {{total}}, the rest are folded"
+  },
+  "support": {
+    "queues": {
+      "wait_us": "To do",
+      "mine": "In progress",
+      "late": "Overdue",
+      "wait_client": "Waiting for customer",
+      "snoozed": "On hold",
+      "all": "All"
+    },
+    "status": {
+      "open": "Open",
+      "answered": "Waiting for customer",
+      "pending": "On hold",
+      "closed": "Closed"
+    },
+    "searchPlaceholder": "Search messages, subject, customer",
+    "emptyQueue": "This queue is empty",
+    "pickTicket": "Pick a ticket on the left",
+    "waiting": "waiting",
+    "takeIt": "Take it",
+    "close": "Close",
+    "operator": "Operator",
+    "client": "Customer",
+    "hasMedia": "Attachment: {{type}}",
+    "replyPlaceholder": "Reply to the customer…",
+    "sendHint": "Ctrl+Enter to send, Ctrl+Shift+Enter to send and close",
+    "send": "Send",
+    "sendAndClose": "Reply and close",
+    "replied": "Reply sent",
+    "repliedAndClosed": "Reply sent, ticket closed",
+    "replyFailed": "Could not send the reply",
+    "assigned": "Ticket assigned to you",
+    "sync": "Sync from bot",
+    "synced": "Synced, tickets updated: {{updated}}",
+    "syncFailed": "Could not sync tickets",
+    "assignedTo": "Taken by admin #{{id}}",
+    "unassign": "Release",
+    "unassigned": "Ticket released",
+    "alsoViewing": "Also viewing: {{names}}",
+    "snoozed": "Ticket snoozed",
+    "macroSetsStatus": "Status → {{status}}",
+    "macroApplied": "Template: {{title}}",
+    "metrics": {
+      "title": "Last {{days}} days",
+      "created": "Received",
+      "avgFirstResponse": "First reply",
+      "min": "min",
+      "breached": "Overdue"
+    },
+    "hotkeys": "J/K to move, R to reply, / for a template, A to take",
+    "backToQueue": "Back to queue",
+    "attach": "Attach a file",
+    "attached": "File sent to the customer",
+    "attachFailed": "Could not send the file",
+    "customer": {
+      "subscription": "Subscription",
+      "balance": "Balance",
+      "active": "active",
+      "until": "until",
+      "openProfile": "Profile",
+      "devices": "Devices",
+      "traffic": "Traffic",
+      "unlimited": "unlimited",
+      "lastSeen": "Last seen",
+      "note": "Customer note",
+      "notePlaceholder": "Note about the customer — visible to all operators",
+      "noteSaved": "Note saved",
+      "extend3d": "Extend 3 days",
+      "resetDevices": "Reset devices",
+      "actionDone": "Done"
+    },
+    "downloadFile": "Download",
+    "prevMedia": "Previous",
+    "nextMedia": "Next",
+    "emptySearch": "Nothing found",
+    "resetSearch": "Clear search",
+    "priority": {
+      "urgent": "Urgent",
+      "high": "High"
+    },
+    "confirm": {
+      "close": {
+        "title": "Close this ticket?",
+        "description": "The customer will be notified. This cannot be undone.",
+        "action": "Close"
+      },
+      "replyClose": {
+        "title": "Reply and close?",
+        "description": "The reply goes to the customer and the ticket closes. Closing cannot be undone.",
+        "action": "Send and close"
+      },
+      "steal": {
+        "title": "Take over this ticket?",
+        "description": "It is assigned to another operator — it will leave their queue.",
+        "action": "Take over"
+      },
+      "bulkClose": {
+        "title": "Close selected tickets?",
+        "description": "Every customer will be notified. This cannot be undone.",
+        "action": "Close all"
+      },
+      "release": {
+        "title": "Release assignment?",
+        "description": "The ticket returns to the shared queue and leaves the operator list.",
+        "action": "Release"
+      },
+      "bulkSteal": {
+        "title": "Take over assigned tickets?",
+        "description": "Some of the selected tickets belong to other operators — they will leave their queues.",
+        "action": "Take over"
+      },
+      "extend": {
+        "title": "Extend subscription by 3 days?",
+        "description": "The end date moves immediately and this button cannot undo it.",
+        "action": "Extend"
+      },
+      "resetDevices": {
+        "title": "Reset the customer devices?",
+        "description": "Every current device is unlinked and the customer has to connect again.",
+        "action": "Reset"
+      }
+    },
+    "channel": {
+      "telegram": "Telegram",
+      "cabinet": "Cabinet"
+    },
+    "sending": "sending…",
+    "macroDrop": "drop template",
+    "history": {
+      "title": "Ticket history",
+      "empty": "No actions yet",
+      "system": "system",
+      "actions": {
+        "reply": "reply",
+        "status": "status change",
+        "attach": "attachment",
+        "s3_upload": "upload",
+        "assign": "assigned"
+      }
+    },
+    "bulk": {
+      "selected": "Selected: {{count}}",
+      "assign": "Take",
+      "close": "Close",
+      "done": "Done",
+      "select": "Select ticket"
+    },
+    "snooze": {
+      "h1": "1h",
+      "h3": "3h",
+      "tomorrow": "tomorrow",
+      "week": "week"
+    },
+    "siblings_one": "{{count}} more ticket from this customer:",
+    "siblings_other": "{{count}} more tickets from this customer:",
+    "tagRemove": "Remove tag {{name}}",
+    "tagNew": "+ new tag",
+    "firstResponse": "First reply",
+    "age": "Age",
+    "notify": {
+      "title": "New ticket",
+      "body": "Waiting for a reply: {{count}}",
+      "enable": "Enable notifications"
+    },
+    "assignedToMe": "Mine",
+    "assignedToName": "{{name}}",
+    "takeOver": "Take over",
+    "releaseOther": "Release {{name}}",
+    "loadFailed": "Queue failed to load",
+    "loadFailedHint": "Tickets may still be there — this is a connection failure, not an empty queue.",
+    "ticketLoadFailed": "Conversation failed to load",
+    "waitingCount": "{{count}} tickets waiting for a reply",
+    "shownOf": "Showing {{shown}} of {{total}}",
+    "truncated": "list is capped — narrow it with a filter or search",
+    "emptySearchHint": "Search covers the conversation text, subject, customer name and ticket number.",
+    "ticketGone": "This ticket no longer exists",
+    "ticketGoneHint": "It was deleted in the bot and is already gone from the queue.",
+    "fromUs": "You:",
+    "fromClient": "Client:",
+    "autoReply": "Auto-reply",
+    "autoReplyBadge": "bot",
+    "cardState": {
+      "waiting": "Needs a reply",
+      "late": "Overdue — needs a reply",
+      "answered": "Answered, waiting for the client",
+      "snoozed": "Snoozed",
+      "closed": "Closed"
+    },
+    "snoozeLabel": "Snooze",
+    "snoozeHint": "Take it out of the queue and bring it back in {{time}}",
+    "snoozedUntil": "Snoozed until {{time}}",
+    "macros": {
+      "button": "Templates",
+      "title": "Reply templates",
+      "description": "Insert with “/” in the reply box. Placeholders are filled from the customer card.",
+      "name": "Name",
+      "shortcut": "Shortcut",
+      "body": "Text",
+      "setStatus": "After reply",
+      "keepStatus": "Keep status",
+      "add": "New template",
+      "empty": "No templates yet",
+      "saved": "Template saved",
+      "deleteTitle": "Delete template?",
+      "deleteDescription": "Template “{{title}}” will disappear for all operators.",
+      "placeholders": {
+        "name": "Customer name",
+        "ticket": "Ticket number",
+        "expires": "Subscription end date",
+        "days_left": "Days left",
+        "balance": "Balance",
+        "devices": "Device limit"
+      }
+    }
+  },
+  "asn": {
+    "types": {
+      "mobile": "Mobile carrier",
+      "mobile_isp": "Mobile ISP",
+      "fixed": "Fixed line",
+      "isp": "ISP",
+      "regional_isp": "Regional ISP",
+      "hosting": "Hosting",
+      "datacenter": "Datacenter",
+      "vpn": "VPN",
+      "business": "Business",
+      "infrastructure": "Infrastructure",
+      "residential": "Residential",
+      "edu": "Education",
+      "unknown": "Unknown"
+    },
+    "directory": {
+      "description": "Directory of Russian ASNs from RIPE: the detector uses it to tell mobile networks, hosting and VPN apart. Updated in",
+      "syncLink": "Settings → Sync",
+      "totalRecords": "Total records",
+      "searchPlaceholder": "Search by organization name…",
+      "filterByType": "Filter by type",
+      "allTypes": "All types",
+      "searchHint": "Find an organization by name or pick a provider type",
+      "noResults": "No records found",
+      "orgName": "Organization",
+      "type": "Type",
+      "region": "Region",
+      "showingOf": "Showing {{shown}} of {{total}}"
+    }
   }
 }

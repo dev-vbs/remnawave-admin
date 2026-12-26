@@ -26,11 +26,17 @@ services:
       remnawave-admin-db:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "pgrep -f 'python -m src.main' || exit 1"]
+      # HTTP-чек вебхук-сервера; если вебхук отключён — фолбэк на живость
+      # процесса через /proc (pgrep в slim-образе отсутствует)
+      test: ["CMD-SHELL", "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:${WEBHOOK_PORT:-8080}/webhook/health\", timeout=5)' 2>/dev/null || grep -qa src.main /proc/1/cmdline"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 30s
+      # Бот применяет миграции сам, до подъёма вебхук-сервера. На большой базе
+      # это минуты — за 30 секунд контейнер успевал стать unhealthy, пока
+      # честно ждал собственную миграцию. web-backend с теми же миграциями
+      # получает 120 с, боту нужно не меньше.
+      start_period: 180s
 
   remnawave-admin-db:
     container_name: remnawave-admin-db
@@ -59,10 +65,10 @@ services:
         -c log_min_messages=warning
         -c log_min_duration_statement=1000
         -c "log_line_prefix=%t [%p] "
-        -c shared_buffers=256MB
-        -c work_mem=8MB
+        -c shared_buffers=${ADMIN_DB_SHARED_BUFFERS:-256MB}
+        -c work_mem=${ADMIN_DB_WORK_MEM:-8MB}
         -c maintenance_work_mem=128MB
-        -c effective_cache_size=1GB
+        -c effective_cache_size=${ADMIN_DB_EFFECTIVE_CACHE_SIZE:-1GB}
         -c wal_buffers=16MB
         -c checkpoint_completion_target=0.9
         -c autovacuum_vacuum_scale_factor=0.05
@@ -114,6 +120,10 @@ services:
       - geoip_data:/app/geoip
       - ./backups:/app/backups
       - ./plugins:/app/plugins
+      # Сертификат почтовых портов. Тут же оседает самоподписанный, если
+      # своего не задали — иначе он выписывался бы заново на каждый рестарт,
+      # и принимающие серверы видели бы у нас каждый раз новый ключ.
+      - mail_certs:/app/certs
     ports:
       - "${WEB_BACKEND_PORT:-8081}:${WEB_BACKEND_PORT:-8081}"
       - "${MAIL_INBOUND_PORT:-2525}:${MAIL_INBOUND_PORT:-2525}"
@@ -255,6 +265,7 @@ volumes:
   geoip_data:
   prometheus_data:
   redis_data:
+  mail_certs:
 
 networks:
   remnawave-network:

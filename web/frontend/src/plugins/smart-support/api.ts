@@ -13,14 +13,20 @@ import type {
   AISettingsOut,
   AIStatusResponse,
   ActionExecuteIn,
+  ClientReferenceResponse,
+  SubmissionIn,
+  SubmissionListResponse,
   ActionExecuteOut,
   ActionListResponse,
-  LicenseError,
   ReportResponse,
   SearchResponse,
   SessionListResponse,
   ThresholdSettings,
 } from './types'
+
+// Общая для всех платных плагинов расшифровка 402 — реэкспорт, чтобы
+// страницы плагина продолжали импортировать из './api'.
+export { asLicenseError } from '@/components/plugins/license'
 
 const BASE = '/plugins/smart_support'
 
@@ -61,10 +67,6 @@ export async function updateAISettings(patch: AISettingsIn): Promise<AISettingsO
 export async function fetchAIStatus(): Promise<AIStatusResponse> {
   const { data } = await client.get<AIStatusResponse>(`${BASE}/ai-status`)
   return data
-}
-
-export async function resetAICooldown(): Promise<void> {
-  await client.post(`${BASE}/ai-reset-cooldown`)
 }
 
 export async function fetchActions(): Promise<ActionListResponse> {
@@ -109,18 +111,32 @@ export async function fetchRecentSessions(
   return data
 }
 
-/**
- * Decode a 402 axios error into the plugin's structured payload, if it
- * matches. Returns ``null`` for other error shapes so callers can tell
- * "license blocked" apart from "user not found" or network errors.
- */
-export function asLicenseError(err: unknown): LicenseError | null {
-  if (typeof err !== 'object' || err === null) return null
-  const anyErr = err as { response?: { status?: number; data?: { detail?: unknown } } }
-  if (anyErr.response?.status !== 402) return null
-  const detail = anyErr.response.data?.detail
-  if (typeof detail !== 'object' || detail === null) return null
-  const d = detail as Partial<LicenseError>
-  if (typeof d.plugin !== 'string' || typeof d.license_state !== 'string') return null
-  return detail as LicenseError
+
+// ── общий справочник клиентских приложений ────────────────────────────────
+
+export async function fetchClientReference(): Promise<ClientReferenceResponse> {
+  const { data } = await client.get<ClientReferenceResponse>(`${BASE}/clients`)
+  return data
+}
+
+export async function fetchSubmissions(
+  status: 'open' | 'all' = 'open',
+): Promise<SubmissionListResponse> {
+  const { data } = await client.get<SubmissionListResponse>(`${BASE}/clients/submissions`, {
+    params: { status },
+  })
+  return data
+}
+
+export async function proposeChange(body: SubmissionIn): Promise<{ id: number }> {
+  const { data } = await client.post<{ id: number }>(`${BASE}/clients/submissions`, body)
+  return data
+}
+
+export async function voteSubmission(
+  id: number,
+  vote: number,
+): Promise<{ votes_up: number; votes_down: number; my_vote: number }> {
+  const { data } = await client.post(`${BASE}/clients/submissions/${id}/vote`, { vote })
+  return data
 }

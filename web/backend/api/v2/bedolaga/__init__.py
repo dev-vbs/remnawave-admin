@@ -4,23 +4,28 @@ import logging
 from fastapi import APIRouter, HTTPException
 from httpx import HTTPStatusError, ConnectError, TimeoutException
 
-from web.backend.core.config import get_web_settings
-from shared.bedolaga_client import bedolaga_client
+from shared.bedolaga_client import ensure_configured as _configure_client
 
 logger = logging.getLogger(__name__)
 
 
 def ensure_configured():
     """Lazily configure the Bedolaga client from settings."""
-    if bedolaga_client.is_configured:
-        return
-    settings = get_web_settings()
-    if not settings.bedolaga_api_url or not settings.bedolaga_api_token:
+    if not _configure_client():
         raise HTTPException(
             status_code=503,
             detail="Bedolaga API is not configured. Set BEDOLAGA_API_URL and BEDOLAGA_API_TOKEN.",
         )
-    bedolaga_client.configure(settings.bedolaga_api_url, settings.bedolaga_api_token)
+
+
+def upstream_status(code: int) -> int:
+    """Код ответа Бедолаги → код нашего ответа.
+
+    401/403 от Бедолаги — это отказ её токену, а не сессии админа. Отдать их
+    как есть значило разлогинить админа: фронт принимает 401 за истёкшую
+    сессию. Такие ответы превращаются в 502 «внешний сервис отказал».
+    """
+    return 502 if code in (401, 403) else code
 
 
 async def proxy_request(coro_fn):
@@ -30,7 +35,8 @@ async def proxy_request(coro_fn):
         return await coro_fn()
     except HTTPStatusError as e:
         logger.warning("Bedolaga API error: %s %s", e.response.status_code, e.response.text[:200])
-        raise HTTPException(status_code=e.response.status_code, detail=f"Bedolaga API error: {e.response.status_code}")
+        raise HTTPException(status_code=upstream_status(e.response.status_code),
+                            detail=f"Bedolaga API error: {e.response.status_code}")
     except (ConnectError, TimeoutException) as e:
         logger.warning("Bedolaga API connection error: %s", e)
         raise HTTPException(status_code=502, detail="Cannot connect to Bedolaga API")

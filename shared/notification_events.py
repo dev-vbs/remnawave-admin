@@ -28,19 +28,23 @@ CATALOG: List[Dict[str, Any]] = [
     {
         "id": "violations",
         "label": "Нарушения",
-        "description": "Multi-factor детектор abuse, торрент/P2P, превышение скорости трафика, HWID-blacklist",
+        "description": "Multi-factor детектор abuse, торрент/P2P, превышение расхода трафика, HWID-blacklist, переезд устройства между аккаунтами",
         "category": "violations",
         "events": [
             _e("violation.detected", "Multi-factor abuse (temporal/geo/ASN/profile/device/HWID)", "warning"),
             _e("violation.torrent", "Торрент/P2P трафик", "critical"),
-            _e("violation.traffic_rate", "Превышение скорости трафика", "warning"),
+            _e("violation.traffic_rate", "Превышение расхода трафика", "warning"),
             _e("violation.hwid_blacklist", "Совпадение с HWID-blacklist", "critical"),
+            _e("violation.hwid_reused", "HWID переехал на другой аккаунт", "warning"),
+            _e("violation.hwid_blacklist_revived", "Подписка ожила на HWID из чёрного списка", "critical"),
+            _e("violation.ip_trial_reuse", "Несколько пробных подписок с одного адреса", "warning"),
+            _e("violation.ip_blocked", "Адрес занесён в стоп-лист", "warning"),
         ],
     },
     {
         "id": "system_alerts",
         "label": "Системные алерты",
-        "description": "Падения нод, эскалации алертов от alert_engine",
+        "description": "Падения нод и пороги нагрузки — из правил автоматизаций",
         "category": "alerts",
         "events": [
             _e("node.connection_lost", "Нода ушла офлайн", "critical"),

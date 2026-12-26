@@ -115,6 +115,68 @@ class BedolagaClient:
     async def get_user_by_telegram(self, telegram_id: int) -> dict:
         return await self._get(f"/users/by-telegram-id/{telegram_id}")
 
+    async def get_user_by_email(self, email: str, page_size: int = 200, max_pages: int = 50) -> Optional[dict]:
+        """Find an email-only user using the paginated public users contract.
+
+        Bedolaga has no dedicated lookup endpoint for email addresses. Newer
+        versions match email in ``/users?search=`` — one request; older ones
+        don't, so a miss falls back to scanning pages. Either way the exact
+        normalized value is compared locally: a partial search hit is not an
+        identity match.
+        """
+        target = email.strip().casefold()
+        if not target:
+            return None
+
+        try:
+            found = await self.list_users(limit=50, search=email.strip())
+            for user in (found.get("items", []) if isinstance(found, dict) else []):
+                if str((user or {}).get("email") or "").strip().casefold() == target:
+                    return user
+        except Exception as e:  # noqa: BLE001
+            logger.debug("Bedolaga email search failed, scanning pages: %s", e)
+
+        offset = 0
+        # Предохранитель: бот без учёта offset отдавал бы одну и ту же полную страницу вечно
+        for _ in range(max_pages):
+            page = await self.list_users(limit=page_size, offset=offset)
+            items = page.get("items", []) if isinstance(page, dict) else []
+            for user in items:
+                candidate = str((user or {}).get("email") or "").strip().casefold()
+                if candidate == target:
+                    return user
+
+            offset += len(items)
+            total = int(page.get("total") or 0) if isinstance(page, dict) else 0
+            if not items or (total and offset >= total) or len(items) < page_size:
+                return None
+        logger.warning("Поиск клиента по email остановлен после %s страниц", max_pages)
+        return None
+
+    async def notify_user(
+        self,
+        user_id: int,
+        text: str,
+        channels: list[str] | None = None,
+        email_subject: str | None = None,
+        email_html: str | None = None,
+    ) -> dict:
+        """Сервисное сообщение клиенту через бота — в Telegram и на почту.
+
+        Бот уже разговаривает с клиентом везде, и письма уходят с привычного
+        ему адреса; свой токен и SMTP панели для этого держать незачем.
+        Ручка появилась в боте отдельно (её нет в старых версиях) — вызывающий
+        обязан быть готов к 404.
+        """
+        payload: dict = {"text": text}
+        if channels:
+            payload["channels"] = channels
+        if email_subject:
+            payload["email_subject"] = email_subject
+        if email_html:
+            payload["email_html"] = email_html
+        return await self._post(f"/users/{user_id}/notify", json=payload)
+
     async def update_user(self, user_id: int, data: dict) -> dict:
         return await self._patch(f"/users/{user_id}", json=data)
 
@@ -146,9 +208,6 @@ class BedolagaClient:
     async def add_devices(self, sub_id: int, data: dict) -> dict:
         return await self._post(f"/subscriptions/{sub_id}/devices", json=data)
 
-    async def reset_devices(self, sub_id: int) -> dict:
-        return await self._post(f"/subscriptions/{sub_id}/reset-devices")
-
     # ── Referrals ──
 
     async def get_all_users(self, limit: int = 200, offset: int = 0) -> dict:
@@ -162,12 +221,86 @@ class BedolagaClient:
         params.update({k: v for k, v in filters.items() if v is not None})
         return await self._get("/transactions", params=params)
 
-    # ── Subscription Events ──
+    # ── Support tickets ──
 
-    async def list_subscription_events(self, limit: int = 20, offset: int = 0, **filters) -> dict:
+    async def list_tickets(self, limit: int = 50, offset: int = 0, **filters) -> list:
         params = {"limit": limit, "offset": offset}
         params.update({k: v for k, v in filters.items() if v is not None})
-        return await self._get("/subscription-events", params=params)
+        return await self._get("/tickets", params=params)
+
+    async def get_ticket(self, ticket_id: int) -> dict:
+        return await self._get(f"/tickets/{ticket_id}")
+
+    async def reply_ticket(
+        self,
+        ticket_id: int,
+        message_text: str,
+        media_type: str | None = None,
+        media_file_id: str | None = None,
+    ) -> dict:
+        payload: dict = {"message_text": message_text}
+        if media_file_id:
+            payload.update({"media_type": media_type or "document", "media_file_id": media_file_id})
+        return await self._post(f"/tickets/{ticket_id}/reply", json=payload)
+
+    async def upload_media(self, content: bytes, filename: str, media_type: str = "document") -> dict:
+        """Залить файл в Telegram через бота и получить его file_id.
+
+        Роутер медиа у бота подключён без префикса: загрузка — ``/upload``,
+        а скачивание — ``/media/{file_id}``.
+        """
+        client = self._get_client()
+        response = await client.post(
+            "/upload",
+            files={"file": (filename, content)},
+            data={"media_type": media_type},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def set_ticket_status(self, ticket_id: int, status: str) -> dict:
+        return await self._post(f"/tickets/{ticket_id}/status", json={"status": status})
+
+    async def set_ticket_priority(self, ticket_id: int, priority: str) -> dict:
+        return await self._post(f"/tickets/{ticket_id}/priority", json={"priority": priority})
+
+    async def download_media(self, file_id: str) -> bytes:
+        """Содержимое файла по его Telegram file_id (нужен для галерей)."""
+        client = self._get_client()
+        response = await client.get(f"/media/{file_id}")
+        response.raise_for_status()
+        return response.content
+
+    async def get_ticket_message_media(self, ticket_id: int, message_id: int) -> dict:
+        return await self._get(f"/tickets/{ticket_id}/messages/{message_id}/media")
+
+    # ── Activity ──
+
+    async def get_user_activity(self, user_id: int, limit: int = 50, offset: int = 0, types: str | None = None) -> dict:
+        """Лента активности пользователя (бот + кабинет).
+
+        Появилась в боте отдельной ручкой Web API; на старых версиях её нет —
+        вызывающий обязан быть готов к 404 (см. api/v2/bedolaga/customers.py).
+        """
+        params: dict = {"limit": limit, "offset": offset}
+        if types:
+            params["types"] = types
+        return await self._get(f"/users/{user_id}/activity", params=params)
+
+    # ── Subscription Events ──
+
+    async def list_subscription_events(
+        self, limit: int = 20, offset: int = 0, event_types: Optional[list] = None,
+    ) -> dict:
+        """Лента событий подписок по всем клиентам — свежие первыми.
+
+        Бот пишет их сам: покупки, продления, пополнения, триалы, промокоды,
+        кампании. Несколько типов — повтором параметра event_type.
+        """
+        params: dict = {"limit": limit, "offset": offset}
+        if event_types:
+            params["event_type"] = list(event_types)
+        return await self._get("/notifications/subscriptions", params=params)
 
     # ── Promo codes ──
 
@@ -199,9 +332,6 @@ class BedolagaClient:
         params = {"limit": limit, "offset": offset}
         params.update({k: v for k, v in filters.items() if v is not None})
         return await self._get("/campaigns", params=params)
-
-    async def get_campaign(self, campaign_id: int) -> dict:
-        return await self._get(f"/campaigns/{campaign_id}")
 
     async def create_campaign(self, data: dict) -> dict:
         return await self._post("/campaigns", json=data)
@@ -246,3 +376,20 @@ class BedolagaClient:
 
 
 bedolaga_client = BedolagaClient()
+
+
+def ensure_configured() -> bool:
+    """Настроить клиент из BEDOLAGA_API_URL / BEDOLAGA_API_TOKEN. False — не задано.
+
+    Общий для веба и бота: у процесса бота клиент никто не поднимал, а веб-
+    настройки ему недоступны — в образе бота нет пакета web.
+    """
+    if bedolaga_client.is_configured:
+        return True
+    from shared.config import get_shared_settings
+
+    settings = get_shared_settings()
+    if not settings.bedolaga_api_url or not settings.bedolaga_api_token:
+        return False
+    bedolaga_client.configure(settings.bedolaga_api_url, settings.bedolaga_api_token)
+    return True

@@ -7,9 +7,69 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from shared.config import get_shared_settings as get_settings
+from shared.db_schema import TRAFFIC_HISTORY_RETENTION_HOURS
 from shared.api_client import api_client
 from shared.database import db_service
 from shared.logger import logger
+
+# Сколько юзеров запрашивать у панели в срезе трафика ноды. Панель
+# отдаёт ровно топ-N, поэтому лимит должен покрывать всех живых на
+# ноде; недобор ловится сверкой с общим итогом ноды.
+NODE_USAGE_TOP_USERS = 1000
+
+# Сколько нод опрашивать одновременно. Флот в несколько сотен нод
+# последовательным циклом обходится дольше, чем интервал самого синка,
+# и данные вечно отстают; безоглядно параллелить тоже нельзя — каждый
+# запрос заставляет панель считать суточный агрегат.
+NODE_TRAFFIC_CONCURRENCY = 8
+
+# Обычный проход — секунды, на большом флоте — минуты. Дольше этого проход
+# считается зависшим: его снимают, следующий идёт по расписанию.
+SYNC_PASS_TIMEOUT_SECONDS = 30 * 60
+
+
+def _node_total_bytes(response: Any, day: str, fallback: int) -> int:
+    """Итог ноды за день из ответа панели.
+
+    3.2.0 отдаёт ``categories`` (даты) и парный ``sparklineData``.
+    Панели постарше такого не присылают — тогда остаётся сумма по
+    юзерам, которую и передал вызывающий.
+    """
+    if not isinstance(response, dict):
+        return fallback
+    cats = response.get("categories")
+    spark = response.get("sparklineData")
+    if not isinstance(cats, list) or not isinstance(spark, list):
+        return fallback
+    try:
+        return int(spark[cats.index(day)])
+    except (ValueError, IndexError, TypeError):
+        return fallback
+
+
+def _srh_is_new(record: Any, since: Optional[datetime]) -> bool:
+    """Запись истории подписки свежее той, что уже лежит локально.
+
+    Сравниваем по времени запроса: номера панель переиспользует после
+    пересоздания своей таблицы, а время идёт только вперёд. Записи без
+    разбираемого времени пропускаем в синк — там они отсеются, зато
+    сломанный формат не остановит наполнение целиком.
+    """
+    if since is None:
+        return True
+    raw = record.get("requestAt") or record.get("request_at") if isinstance(record, dict) else None
+    if isinstance(raw, str):
+        try:
+            raw = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+    if not isinstance(raw, datetime):
+        return True
+    if raw.tzinfo is None:
+        raw = raw.replace(tzinfo=timezone.utc)
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    return raw > since
 
 
 class SyncService:
@@ -61,7 +121,7 @@ class SyncService:
             return
 
         self._running = True
-        logger.info("🔄 Sync service started (interval: %ds)", settings.sync_interval_seconds)
+        logger.debug("Sync service started (interval: %ds)", settings.sync_interval_seconds)
 
         if background:
             # Non-blocking: initial sync + periodic loop in background
@@ -93,7 +153,7 @@ class SyncService:
     
     async def _run_initial_sync(self) -> None:
         """Run initial synchronization of all data."""
-        logger.info("🔄 Running initial sync...")
+        logger.debug("Running initial sync...")
 
         try:
             results = await asyncio.gather(
@@ -120,7 +180,13 @@ class SyncService:
             logger.error("❌ Initial sync failed: %s", e)
     
     async def _periodic_sync_loop(self) -> None:
-        """Periodic sync loop."""
+        """Periodic sync loop.
+
+        Проход идёт отдельной задачей под таймаутом, а сам цикл останавливает
+        только stop(). 27.09.2026 во время сетевого сбоя у хостера проход
+        встал, и цикл молча вышел: синк не шёл 12 часов, пока его не запустили
+        руками, а трафик и HWID в админке всё это время стояли.
+        """
         while self._running:
             try:
                 # Re-read interval each iteration so UI changes take effect without restart
@@ -131,12 +197,22 @@ class SyncService:
                     break
 
                 logger.debug("Running periodic sync...")
-                await self.full_sync()
+                await asyncio.wait_for(
+                    asyncio.create_task(self.full_sync()), timeout=SYNC_PASS_TIMEOUT_SECONDS,
+                )
 
+            except asyncio.TimeoutError:
+                logger.error("Periodic sync pass took over %d s and was cancelled", SYNC_PASS_TIMEOUT_SECONDS)
             except asyncio.CancelledError:
-                break
+                # Отмена, прилетевшая из самого прохода (её роняет сетевой
+                # клиент на обрыве), цикл не касается: он отменён, только если
+                # остановлен stop() или отменена его собственная задача.
+                task = asyncio.current_task()
+                if not self._running or (task is not None and task.cancelling()):
+                    break
+                logger.error("Periodic sync pass was cancelled from inside; the next one runs on schedule")
             except Exception as e:
-                logger.error("Error in periodic sync: %s", e)
+                logger.error("Error in periodic sync: %s", e, exc_info=True)
                 # Continue running, will retry next interval
 
     @staticmethod
@@ -239,11 +315,24 @@ class SyncService:
 
         # Cleanup user-node traffic history (keep 48 hours)
         try:
-            deleted = await db_service.cleanup_old_user_node_traffic_history(keep_hours=48)
+            deleted = await db_service.cleanup_old_user_node_traffic_history(
+                keep_hours=TRAFFIC_HISTORY_RETENTION_HOURS
+            )
             if deleted:
                 logger.debug("Cleaned up %d old user-node traffic history entries", deleted)
         except Exception as e:
             logger.debug("User-node traffic history cleanup failed: %s", e)
+
+        # Снимок трафика: пары, которые давно не обновлялись. Удалённых
+        # юзеров и снятые ноды забирает каскад, а вот пара живого юзера с
+        # нодой, через которую он больше не ходит, иначе осталась бы
+        # навсегда — и на большом флоте снимок пух бы без предела.
+        try:
+            deleted = await db_service.cleanup_stale_user_node_traffic(keep_days=7)
+            if deleted:
+                logger.debug("Cleaned up %d stale user-node traffic rows", deleted)
+        except Exception as e:
+            logger.debug("User-node traffic cleanup failed: %s", e)
 
         logger.debug("Full sync completed: %s", results)
         return results
@@ -262,6 +351,7 @@ class SyncService:
         start = 0
         page_size = 1000  # API max
         api_user_uuids: set[str] = set()
+        api_user_ids: set[int] = set()
 
         try:
             while True:
@@ -293,35 +383,41 @@ class SyncService:
                 if not users:
                     break
 
-                # Collect UUIDs for reconciliation
+                # Collect identifiers for reconciliation (v2: uuid, v3: numeric id)
                 for user in users:
                     user_uuid = user.get("uuid")
                     if user_uuid:
                         api_user_uuids.add(user_uuid)
+                    panel_id = user.get("id")
+                    if panel_id is not None:
+                        api_user_ids.add(int(panel_id))
 
                 # Detect traffic resets: lastTrafficResetAt > last_sync, with
                 # delta-fallback when Panel didn't expose the timestamp.
+                # v3 responses carry a numeric id instead of uuid.
                 try:
-                    batch_uuids = [u["uuid"] for u in users if u.get("uuid")]
-                    if batch_uuids:
-                        old_traffic = await db_service.get_used_traffic_map(batch_uuids)
-                        users_meta = await db_service.get_sync_metadata("users")
-                        last_traffic_sync = users_meta["last_sync_at"] if users_meta else None
-                        if last_traffic_sync is not None and last_traffic_sync.tzinfo is None:
-                            last_traffic_sync = last_traffic_sync.replace(tzinfo=timezone.utc)
+                    users_meta = await db_service.get_sync_metadata("users")
+                    last_traffic_sync = users_meta["last_sync_at"] if users_meta else None
+                    if last_traffic_sync is not None and last_traffic_sync.tzinfo is None:
+                        last_traffic_sync = last_traffic_sync.replace(tzinfo=timezone.utc)
 
-                        reset_uuids = []
+                    page_uses_ids = (
+                        not any(u.get("uuid") for u in users)
+                        and all(u.get("id") is not None for u in users)
+                    )
+                    if page_uses_ids:
+                        batch_ids = [int(u["id"]) for u in users if u.get("id") is not None]
+                        old_traffic = await db_service.get_used_traffic_map_by_id(batch_ids)
+
+                        reset_ids = []
                         for u in users:
-                            uid = u.get("uuid")
-                            if not uid:
-                                continue
+                            uid = int(u["id"])
                             ut = u.get("userTraffic") or {}
                             ut_val = ut.get("usedTrafficBytes")
                             new_used = int(ut_val if ut_val is not None else (u.get("usedTrafficBytes") or 0))
                             old_used = old_traffic.get(uid, 0)
                             last_reset_s = u.get("lastTrafficResetAt")
 
-                            # Primary: Panel явно прислал timestamp ресета — сравниваем с последним sync'ом.
                             primary_hit = False
                             if last_reset_s and last_traffic_sync is not None:
                                 try:
@@ -329,24 +425,65 @@ class SyncService:
                                 except ValueError:
                                     last_reset = None
                                 if last_reset is not None and last_traffic_sync < last_reset:
-                                    reset_uuids.append(uid)
+                                    reset_ids.append(uid)
                                     primary_hit = True
                                     logger.debug(
-                                        "TRAFFIC RESET via timestamp uuid=%s last_sync=%s last_reset=%s",
+                                        "TRAFFIC RESET via timestamp id=%s last_sync=%s last_reset=%s",
                                         uid, last_traffic_sync, last_reset_s,
                                     )
 
-                            # Fallback: timestamp пустой/кривой, но used_traffic явно упал.
                             if not primary_hit and old_used > 0 and new_used < old_used:
-                                reset_uuids.append(uid)
+                                reset_ids.append(uid)
                                 logger.debug(
-                                    "TRAFFIC RESET via delta uuid=%s old=%d new=%d",
+                                    "TRAFFIC RESET via delta id=%s old=%d new=%d",
                                     uid, old_used, new_used,
                                 )
 
-                        if reset_uuids:
-                            await db_service.reset_raw_traffic(reset_uuids)
-                            logger.info("Traffic reset detected for %d users, raw counters zeroed", len(reset_uuids))
+                        if reset_ids:
+                            await db_service.reset_raw_traffic_by_id(reset_ids)
+                            logger.info("Traffic reset detected for %d users, raw counters zeroed", len(reset_ids))
+                    else:
+                        batch_uuids = [u["uuid"] for u in users if u.get("uuid")]
+                        if batch_uuids:
+                            old_traffic = await db_service.get_used_traffic_map(batch_uuids)
+
+                            reset_uuids = []
+                            for u in users:
+                                uid = u.get("uuid")
+                                if not uid:
+                                    continue
+                                ut = u.get("userTraffic") or {}
+                                ut_val = ut.get("usedTrafficBytes")
+                                new_used = int(ut_val if ut_val is not None else (u.get("usedTrafficBytes") or 0))
+                                old_used = old_traffic.get(uid, 0)
+                                last_reset_s = u.get("lastTrafficResetAt")
+
+                                # Primary: Panel явно прислал timestamp ресета — сравниваем с последним sync'ом.
+                                primary_hit = False
+                                if last_reset_s and last_traffic_sync is not None:
+                                    try:
+                                        last_reset = datetime.fromisoformat(last_reset_s.replace("Z", "+00:00"))
+                                    except ValueError:
+                                        last_reset = None
+                                    if last_reset is not None and last_traffic_sync < last_reset:
+                                        reset_uuids.append(uid)
+                                        primary_hit = True
+                                        logger.debug(
+                                            "TRAFFIC RESET via timestamp uuid=%s last_sync=%s last_reset=%s",
+                                            uid, last_traffic_sync, last_reset_s,
+                                        )
+
+                                # Fallback: timestamp пустой/кривой, но used_traffic явно упал.
+                                if not primary_hit and old_used > 0 and new_used < old_used:
+                                    reset_uuids.append(uid)
+                                    logger.debug(
+                                        "TRAFFIC RESET via delta uuid=%s old=%d new=%d",
+                                        uid, old_used, new_used,
+                                    )
+
+                            if reset_uuids:
+                                await db_service.reset_raw_traffic(reset_uuids)
+                                logger.info("Traffic reset detected for %d users, raw counters zeroed", len(reset_uuids))
                 except Exception as e:
                     logger.warning("Failed to detect traffic resets: %s", e)
 
@@ -369,7 +506,21 @@ class SyncService:
                 if start >= total or len(users) < page_size:
                     break
 
-            # Remove local users that no longer exist in API
+            # Remove local users that no longer exist in API.
+            # v3: reconcile by panel numeric id (rows without a panel id are
+            # never deleted — the panel can't verify them without a uuid).
+            if api_user_ids:
+                try:
+                    local_ids = await db_service.get_all_user_ids()
+                    stale_ids = local_ids - api_user_ids
+                    removed = 0
+                    for panel_id in stale_ids:
+                        await db_service.delete_user_by_id(panel_id)
+                        removed += 1
+                    if removed:
+                        logger.info("Removed %d stale users from local DB (not in API)", removed)
+                except Exception as e:
+                    logger.warning("Failed to reconcile stale users (by id): %s", e)
             if api_user_uuids:
                 try:
                     # Используем lightweight запрос — только UUID, без raw_data
@@ -438,6 +589,9 @@ class SyncService:
                 for local_node in local_nodes:
                     local_uuid = local_node.get("uuid")
                     if not local_uuid:
+                        continue
+                    if local_node.get("isExternal") or local_node.get("is_external"):
+                        # Свои серверы в панели не живут — синк их не удаляет.
                         continue
                     if str(local_uuid).lower() not in api_node_uuids:
                         stale_uuids.append(str(local_uuid))
@@ -761,39 +915,57 @@ class SyncService:
     async def _handle_user_webhook_with_diff(self, event: str, event_data: Dict[str, Any]) -> Dict[str, Any]:
         """Handle user webhook events with diff tracking."""
         uuid = event_data.get("uuid")
+        panel_id = event_data.get("id")
         result = {
             "old_data": None,
             "new_data": event_data,
             "changes": [],
             "is_new": False
         }
-        
-        if not uuid:
-            logger.warning("User webhook event without UUID: %s", event)
+
+        if not uuid and panel_id is None:
+            logger.warning("User webhook event without UUID or id: %s", event)
             return result
-        
+
         # Get old data from DB before updating
         # Данные из БД уже в формате API (через _db_row_to_api_format)
-        old_db_record = await db_service.get_user_by_uuid(uuid)
+        if uuid:
+            old_db_record = await db_service.get_user_by_uuid(uuid)
+        else:
+            old_db_record = await db_service.get_user_by_id(int(panel_id))
         if old_db_record and old_db_record.get("uuid"):
             result["old_data"] = old_db_record
-            logger.debug("Found old user data in DB for diff: %s", uuid)
-        
+
         if event == "user.deleted":
-            await db_service.delete_user(uuid)
-            logger.debug("Deleted user %s from database (webhook)", uuid)
+            if uuid:
+                await db_service.delete_user(uuid)
+                logger.debug("Deleted user %s from database (webhook)", uuid)
+            else:
+                await db_service.delete_user_by_id(int(panel_id))
+                logger.debug("Deleted user %s from database (webhook)", panel_id)
         else:
+            # Панель шлёт в событиях activeInternalSquads всегда пустым (в её
+            # коде так и написано: «for performance reasons»). Перетирать этим
+            # синхронизированные сквады нельзя — иначе после любого события
+            # юзер выпадает из фильтра по скваду до следующего полного синка.
+            old = result["old_data"] or {}
+            if not event_data.get("activeInternalSquads") and old.get("activeInternalSquads"):
+                event_data = {**event_data, "activeInternalSquads": old["activeInternalSquads"]}
+                result["new_data"] = event_data
+
             # Upsert new data
             await db_service.upsert_user({"response": event_data})
-            logger.debug("Updated user %s in database (webhook: %s)", uuid, event)
-            
-            # Calculate changes if we have old data
+
+            # Calculate changes if we have old data. Одна сводная строка
+            # вместо простыни (found/updated/по строке на поле/calculated).
             if result["old_data"]:
                 result["changes"] = _compare_user_data(result["old_data"], event_data)
-                logger.debug("Calculated %d changes for user %s", len(result["changes"]), uuid)
+                logger.debug("Webhook %s: user %s, %d change(s)",
+                             event, uuid or panel_id, len(result["changes"]))
             else:
                 result["is_new"] = True
-        
+                logger.debug("Webhook %s: user %s (new)", event, uuid or panel_id)
+
         return result
     
     async def _handle_node_webhook_with_diff(self, event: str, event_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -877,12 +1049,23 @@ class SyncService:
         user_data = event_data.get("user") or {}
         hwid_data = event_data.get("hwidDevice") or event_data.get("hwidUserDevice") or {}
 
-        user_uuid = user_data.get("uuid") or hwid_data.get("userUuid")
+        user_key = user_data.get("uuid") or hwid_data.get("userUuid") or hwid_data.get("userId") or user_data.get("id")
         hwid = hwid_data.get("hwid")
 
-        if not user_uuid or not hwid:
+        if not user_key or not hwid:
             logger.warning("HWID webhook event without user UUID or HWID: %s", event)
             return result
+
+        # v3 panel шлёт числовой id пользователя — резолвим в локальный uuid.
+        user_uuid = await self._resolve_local_user_uuid(user_key)
+        if not user_uuid:
+            logger.warning("HWID webhook: unknown panel user %s (user not synced yet)", user_key)
+            return result
+
+        # отдаём наружу: по ним вызывающий решает, не переехало ли устройство
+        # с чужого аккаунта, — резолв уже сделан, второй раз его делать незачем
+        result["user_uuid"] = user_uuid
+        result["hwid"] = hwid
 
         if event == "user_hwid_devices.added":
             # Добавляем устройство в БД
@@ -931,6 +1114,110 @@ class SyncService:
 
     # ==================== Node Traffic Sync ====================
 
+    async def _sync_one_node_traffic(
+        self, node: Dict[str, Any], start_str: str, end_str: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Снять трафик по одной ноде. None — если панель не ответила.
+
+        Возвращает то, что нужно сложить в базу: дельты по юзерам, строки
+        снимка и итог ноды. Снимок читается срезом только этой ноды —
+        таблица целиком на большом флоте в память не помещается.
+        """
+        node_uuid = str(node["uuid"])
+        try:
+            result = await api_client.get_node_users_usage(
+                node_uuid, start=start_str, end=end_str,
+                top_users_limit=NODE_USAGE_TOP_USERS,
+            )
+            response = result.get("response", result) if isinstance(result, dict) else result
+            # 3.2.0 переименовала список в topUsers и режет его
+            # topUsersLimit — отсюда и большой лимит выше. Старый
+            # ключ оставлен для панелей постарше.
+            if isinstance(response, dict):
+                rows = response.get("topUsers") or response.get("users") or []
+            else:
+                rows = response if isinstance(response, list) else []
+
+            # Endpoint returns one entry per user; v2 keys rows by
+            # userUuid, v3 by numeric id — accept both.
+            user_totals: dict[str, int] = {}
+            for row in rows:
+                key = str(row.get("userUuid") or row.get("id") or row.get("userId") or "").strip()
+                if not key or key == "None":
+                    continue
+                user_totals[key] = user_totals.get(key, 0) + int(
+                    row.get("trafficBytes") or row.get("total", 0) or 0
+                )
+
+            # v3 rows carry the numeric panel id — resolve to local uuid
+            # (DB deltas/snapshots are keyed on local uuid). Резолвим всю
+            # страницу разом: поштучно это тысяча запросов на ноду.
+            numeric = [int(k) for k in user_totals if k.isdigit()]
+            if numeric:
+                id_map = await db_service.get_uuid_map_by_panel_ids(numeric)
+                resolved: dict[str, int] = {}
+                for key, val in user_totals.items():
+                    if not key.isdigit():
+                        resolved[key] = val
+                        continue
+                    local_uuid = id_map.get(int(key))
+                    if local_uuid:
+                        resolved[local_uuid] = val
+                    else:
+                        logger.debug(
+                            "Traffic for unknown panel user id %s (not synced yet), skipping", key,
+                        )
+                user_totals = resolved
+
+            logger.debug(
+                "Node %s: %d rows, %d unique users",
+                node.get("name", node_uuid), len(rows), len(user_totals),
+            )
+
+            old_bytes_by_user = await db_service.get_user_node_traffic_snapshot_for_node(node_uuid)
+
+            raw_deltas: dict[str, int] = {}
+            node_deltas: list = []
+            traffic_upserts: list = []
+            node_traffic_sum = 0
+
+            for user_uuid, new_bytes in user_totals.items():
+                node_traffic_sum += new_bytes
+                if new_bytes <= 0:
+                    continue
+                # Compute delta from previous snapshot
+                old_bytes = old_bytes_by_user.get(user_uuid, 0)
+                if new_bytes > old_bytes:
+                    delta = new_bytes - old_bytes
+                elif new_bytes < old_bytes:
+                    delta = new_bytes
+                else:
+                    delta = 0
+
+                if delta > 0:
+                    raw_deltas[user_uuid] = delta
+                    node_deltas.append((user_uuid, node_uuid, delta))
+
+                traffic_upserts.append((user_uuid, node_uuid, new_bytes))
+
+            return {
+                "raw_deltas": raw_deltas,
+                "node_deltas": node_deltas,
+                "traffic_upserts": traffic_upserts,
+                # Итог ноды берём у панели: сумма по юзерам занизит
+                # его, если их на ноде больше запрошенного лимита.
+                "node_total": (
+                    node_uuid,
+                    _node_total_bytes(response, start_str, fallback=node_traffic_sum),
+                ),
+            }
+        except Exception as e:
+            logger.warning(
+                "Failed to sync traffic for node %s: %s",
+                node.get("name", node_uuid), e,
+            )
+            return None
+
     async def sync_node_traffic(self) -> int:
         """Sync per-user traffic for each active node from Remnawave API.
 
@@ -938,6 +1225,11 @@ class SyncService:
         computes deltas from previous snapshot, accumulates raw traffic in users table,
         and updates the snapshot in user_node_traffic.
         Returns total number of upserted records.
+
+        Флот обходится пачками, а результат каждой пачки сразу уходит в
+        базу: последовательный цикл на несколько сотен нод растягивался
+        дольше, чем интервал самого синка, а копить весь обход в памяти
+        незачем.
         """
         if not db_service.is_connected:
             return 0
@@ -948,99 +1240,62 @@ class SyncService:
                 n for n in nodes
                 if (n.get("isConnected") or n.get("is_connected"))
                 and not (n.get("isDisabled") or n.get("is_disabled"))
+                # У своего сервера нет трафика в панели — запрос вернул бы 404
+                and not (n.get("isExternal") or n.get("is_external"))
             ]
 
             now = datetime.now(timezone.utc)
             start_str = now.replace(hour=0, minute=0, second=0, microsecond=0).strftime("%Y-%m-%d")
             end_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
 
-            # Get previous snapshot to compute deltas
-            old_snapshot = await db_service.get_user_node_traffic_snapshot()
-
             total_synced = 0
-            # Accumulate deltas: {user_uuid: total_delta_bytes}
-            raw_deltas: dict[str, int] = {}
-            # Per-user-per-node deltas for daily traffic history
-            node_deltas: list[tuple[str, str, int]] = []
-            # Accumulate per-node totals for traffic snapshots
-            node_totals: dict[str, int] = {}
-            # Batch upsert buffer: (user_uuid, node_uuid, traffic_bytes)
-            traffic_upserts: list[tuple[str, str, int]] = []
 
-            for node in active_nodes:
-                node_uuid = str(node["uuid"])
-                try:
-                    result = await api_client.get_node_users_usage_legacy(
-                        node_uuid, start=start_str, end=end_str
-                    )
-                    response = result.get("response", result) if isinstance(result, dict) else result
-                    rows = response if isinstance(response, list) else []
+            for offset in range(0, len(active_nodes), NODE_TRAFFIC_CONCURRENCY):
+                chunk = active_nodes[offset:offset + NODE_TRAFFIC_CONCURRENCY]
+                results = await asyncio.gather(*(
+                    self._sync_one_node_traffic(node, start_str, end_str) for node in chunk
+                ))
 
-                    # Legacy endpoint returns one row per user-per-day with userUuid — aggregate per user
-                    user_totals: dict[str, int] = {}
-                    for row in rows:
-                        uuid = (row.get("userUuid") or "").strip()
-                        if not uuid:
-                            continue
-                        user_totals[uuid] = user_totals.get(uuid, 0) + int(row.get("total", 0) or 0)
+                # Accumulate deltas: {user_uuid: total_delta_bytes}
+                raw_deltas: dict[str, int] = {}
+                node_deltas: list = []
+                traffic_upserts: list = []
+                node_totals: dict[str, int] = {}
 
-                    logger.debug(
-                        "Node %s: %d rows, %d unique users",
-                        node.get("name", node_uuid), len(rows), len(user_totals),
-                    )
+                for item in results:
+                    if not item:
+                        continue
+                    for user_uuid, delta in item["raw_deltas"].items():
+                        raw_deltas[user_uuid] = raw_deltas.get(user_uuid, 0) + delta
+                    node_deltas.extend(item["node_deltas"])
+                    traffic_upserts.extend(item["traffic_upserts"])
+                    nid, total = item["node_total"]
+                    node_totals[nid] = total
 
-                    node_traffic_sum = 0
-                    for user_uuid, new_bytes in user_totals.items():
-                        node_traffic_sum += new_bytes
-                        if new_bytes <= 0:
-                            continue
-                        # Compute delta from previous snapshot
-                        old_bytes = old_snapshot.get(user_uuid, {}).get(node_uuid, 0)
-                        if new_bytes > old_bytes:
-                            delta = new_bytes - old_bytes
-                        elif new_bytes < old_bytes:
-                            delta = new_bytes
-                        else:
-                            delta = 0
+                # Batch upsert all traffic records at once (1 query instead of N)
+                if traffic_upserts:
+                    total_synced += await db_service.batch_upsert_user_node_traffic(traffic_upserts)
 
-                        if delta > 0:
-                            raw_deltas[user_uuid] = raw_deltas.get(user_uuid, 0) + delta
-                            node_deltas.append((user_uuid, node_uuid, delta))
+                # Accumulate raw traffic deltas into users table
+                if raw_deltas:
+                    await db_service.increment_raw_traffic(raw_deltas)
+                    logger.debug("Accumulated raw traffic deltas for %d users", len(raw_deltas))
 
-                        traffic_upserts.append((user_uuid, node_uuid, new_bytes))
+                # Save per-user-per-node deltas for daily traffic metric
+                if node_deltas:
+                    await db_service.insert_user_node_traffic_deltas(node_deltas)
+                    logger.debug("Saved %d user-node traffic deltas", len(node_deltas))
 
-                    node_totals[node_uuid] = node_traffic_sum
-                except Exception as e:
-                    logger.warning(
-                        "Failed to sync traffic for node %s: %s",
-                        node.get("name", node_uuid), e,
-                    )
-
-            # Batch upsert all traffic records at once (1 query instead of N)
-            if traffic_upserts:
-                total_synced = await db_service.batch_upsert_user_node_traffic(traffic_upserts)
-
-            # Accumulate raw traffic deltas into users table
-            if raw_deltas:
-                await db_service.increment_raw_traffic(raw_deltas)
-                logger.debug("Accumulated raw traffic deltas for %d users", len(raw_deltas))
-
-            # Save per-user-per-node deltas for daily traffic metric
-            if node_deltas:
-                await db_service.insert_user_node_traffic_deltas(node_deltas)
-                logger.debug("Saved %d user-node traffic deltas", len(node_deltas))
-
-            # Save per-node traffic snapshots for timeseries chart
-            if node_totals:
-                snapshots = [(nid, total) for nid, total in node_totals.items()]
-                await db_service.insert_node_traffic_snapshots(snapshots)
+                # Save per-node traffic snapshots for timeseries chart
+                if node_totals:
+                    await db_service.insert_node_traffic_snapshots(list(node_totals.items()))
 
             await db_service.update_sync_metadata(
                 key="node_traffic",
                 status="success",
                 records_synced=total_synced,
             )
-            logger.info("Synced node traffic  records=%-5d  nodes=%d", total_synced, len(active_nodes))
+            logger.debug("Synced node traffic  records=%-5d  nodes=%d", total_synced, len(active_nodes))
             return total_synced
 
         except Exception as e:
@@ -1060,9 +1315,17 @@ class SyncService:
         """
         if not db_service.is_connected:
             return False
-        
+
         try:
-            user = await api_client.get_user_by_uuid(uuid)
+            identifier: Any = uuid
+            if isinstance(identifier, str) and not identifier.isdigit():
+                # Локальный uuid → панельный id (v3 не умеет искать по uuid).
+                panel_id = await db_service.get_user_panel_id_by_uuid(identifier)
+                if panel_id is None:
+                    logger.warning("Cannot sync single user %s: unknown panel id", uuid)
+                    return False
+                identifier = panel_id
+            user = await api_client.get_user_by_id(identifier)
             await db_service.upsert_user(user)
             logger.debug("Synced single user %s", uuid)
             return True
@@ -1104,22 +1367,23 @@ class SyncService:
             logger.warning("Failed to sync single host %s: %s", uuid, e)
             return False
 
-    async def sync_user_hwid_devices(self, user_uuid: str) -> int:
+    async def sync_user_hwid_devices(self, user_key: str) -> int:
         """
         Sync HWID devices for a single user from API to database.
+        user_key — panel identifier (uuid in v2, numeric id in v3).
         Returns number of synced devices.
         """
         if not db_service.is_connected:
             return 0
 
         try:
-            result = await api_client.get_user_hwid_devices(user_uuid)
+            result = await api_client.get_user_hwid_devices(user_key)
 
             # Handle various API response formats (same logic as GET endpoint)
             response = result.get("response", result) if isinstance(result, dict) else result
             if isinstance(response, list):
                 devices = response
-            elif isinstance(response, dict):
+            elif isinstance(response, dict) and any(k in response for k in ("devices", "hwidDevices", "list")):
                 # Try common nested keys: "devices", "hwidDevices", "list"
                 devices = (
                     response.get("devices")
@@ -1128,7 +1392,20 @@ class SyncService:
                     or []
                 )
             else:
-                devices = []
+                # Пустое тело или незнакомая форма ответа — это не «устройств
+                # нет». Раньше такой ответ отвязывал у человека все устройства
+                # разом, и в карточке они уезжали в «Удалённые» одной минутой.
+                logger.warning(
+                    "HWID devices for %s: unexpected response %s, skipping sync",
+                    user_key, type(response).__name__,
+                )
+                return 0
+
+            # DB keyed on local uuid — resolve the panel identifier first.
+            user_uuid = await self._resolve_local_user_uuid(user_key)
+            if not user_uuid:
+                logger.warning("Cannot sync HWID devices: unknown user %s", user_key)
+                return 0
 
             if not devices:
                 # Если устройств нет - удаляем все из БД
@@ -1139,7 +1416,7 @@ class SyncService:
             if not isinstance(devices, list):
                 logger.warning(
                     "Unexpected devices type %s for user %s, skipping sync",
-                    type(devices).__name__, user_uuid,
+                    type(devices).__name__, user_key,
                 )
                 return 0
 
@@ -1148,8 +1425,20 @@ class SyncService:
             return synced
 
         except Exception as e:
-            logger.warning("Failed to sync HWID devices for user %s: %s", user_uuid, e)
+            logger.warning("Failed to sync HWID devices for user %s: %s", user_key, e)
             return 0
+
+    @staticmethod
+    async def _resolve_local_user_uuid(user_key: Any) -> Optional[str]:
+        """Resolve a panel user identifier (uuid or numeric id) to the local user uuid."""
+        if not user_key:
+            return None
+        if isinstance(user_key, str) and not user_key.isdigit():
+            return user_key
+        try:
+            return await db_service.get_user_uuid_by_panel_id(int(user_key))
+        except (TypeError, ValueError):
+            return None
 
     async def sync_all_hwid_devices(self) -> int:
         """
@@ -1163,6 +1452,8 @@ class SyncService:
         start = 0
         page_size = 500
         users_seen: set = set()
+        # Накопитель по всем страницам: {панельный ключ юзера: [устройства]}
+        devices_by_key: Dict[Any, List[Dict]] = {}
 
         try:
             while True:
@@ -1187,37 +1478,53 @@ class SyncService:
                 if not devices:
                     break
 
-                # Группируем устройства по пользователям
-                devices_by_user: Dict[str, List[Dict]] = {}
+                # Только копим: синк по пользователю идёт ниже, когда собраны
+                # все страницы. Устройства одного пользователя панель отдаёт
+                # не подряд, и на границе страниц они расходятся по двум
+                # порциям. Синк с порцией N помечал отвязанными устройства из
+                # порции N+1, а тот — из N. На живой установке (841 устройство,
+                # страницы по 500) один проход разом «отвязал» 105 устройств у
+                # 63 пользователей, и карточка показывала одно устройство до
+                # ручного обновления.
                 for device in devices:
-                    user_uuid = device.get("userUuid")
-                    if user_uuid:
-                        if user_uuid not in devices_by_user:
-                            devices_by_user[user_uuid] = []
-                        devices_by_user[user_uuid].append(device)
-
-                # Синхронизируем устройства по пользователям
-                for user_uuid, user_devices in devices_by_user.items():
-                    try:
-                        synced = await db_service.sync_user_hwid_devices(user_uuid, user_devices)
-                        total_synced += synced
-                    except Exception as e:
-                        logger.warning("Failed to sync HWID devices for user %s: %s", user_uuid, e)
-                users_seen.update(devices_by_user)
+                    user_key = device.get("userUuid") or device.get("userId")
+                    if user_key:
+                        devices_by_key.setdefault(user_key, []).append(device)
 
                 # Проверяем, достигли ли конца
                 start += page_size
                 if start >= total or len(devices) < page_size:
                     break
 
+            # Синхронизируем устройства по пользователям — теперь полными наборами
+            for user_key, user_devices in devices_by_key.items():
+                # В БД ключ — локальный uuid; v3 присылает числовой id.
+                user_uuid = await self._resolve_local_user_uuid(user_key)
+                if not user_uuid:
+                    logger.debug("Skipping HWID sync: no local user for panel key %s", user_key)
+                    continue
+                users_seen.add(user_uuid)
+                try:
+                    synced = await db_service.sync_user_hwid_devices(user_uuid, user_devices)
+                    total_synced += synced
+                except Exception as e:
+                    logger.warning("Failed to sync HWID devices for user %s: %s", user_uuid, e)
+
             # Юзеры, у которых в панели удалили последнее устройство, в выдаче
             # API отсутствуют — per-user синк их не чистит. Добираем здесь.
             # Только после полного прохода и непустой выдачи (защита от wipe
             # на пустом/битом ответе API).
             if users_seen:
-                removed = await db_service.delete_hwid_devices_except_users(list(users_seen))
-                if removed:
-                    logger.info("Removed %d stale HWID device rows (users no longer in panel HWID list)", removed)
+                # v3 шлёт числовые id — резолвим в локальные uuid перед сравнением.
+                local_uuids = set()
+                for uk in users_seen:
+                    local = await self._resolve_local_user_uuid(uk)
+                    if local:
+                        local_uuids.add(local)
+                if local_uuids:
+                    removed = await db_service.delete_hwid_devices_except_users(list(local_uuids))
+                    if removed:
+                        logger.info("Removed %d stale HWID device rows (users no longer in panel HWID list)", removed)
 
             # Обновляем метаданные синхронизации
             await db_service.update_sync_metadata(
@@ -1242,15 +1549,19 @@ class SyncService:
         """
         Инкрементально синхронизировать SRH из Panel API в локальную БД.
 
-        Пагинированный запрос с остановкой на первом уже известном id
-        (инкрементальный pull — добавляются только новые записи с последней синхронизации).
+        Пагинированный запрос с остановкой на первой уже известной записи.
+        Точка отсчёта — время последнего запроса, а не максимальный id:
+        панель нумерует историю автоинкрементом и при пересоздании таблицы
+        начинает счёт заново, после чего правило «id больше локального
+        максимума» отбрасывает вообще всё, что приходит (так история и
+        встала 1 июля, молча и без единой ошибки в логах).
 
         Returns: количество новых/обновлённых записей.
         """
         if not db_service.is_connected:
             return 0
 
-        max_local_id = await db_service.get_srh_max_id()
+        since = await db_service.get_srh_max_request_at()
         total_synced = 0
         start = 0
         page_size = 100
@@ -1267,7 +1578,7 @@ class SyncService:
                     break
 
                 # Инкрементальный stop: если все записи страницы уже известны — останавливаемся
-                new_records = [r for r in records if int(r.get("id", 0)) > max_local_id]
+                new_records = [r for r in records if _srh_is_new(r, since)]
                 if not new_records:
                     break
 
@@ -1342,8 +1653,7 @@ def _compare_user_data(old_data: Dict[str, Any], new_data: Dict[str, Any]) -> Li
             old_display = formatter(old_val) if formatter and old_val else (old_val or "—")
             new_display = formatter(new_val) if formatter and new_val else (new_val or "—")
             changes.append(f"• {label}: {old_display} → {new_display}")
-            logger.debug("User diff: %s changed from %r to %r", field, old_val, new_val)
-    
+
     return changes
 
 
@@ -1440,16 +1750,9 @@ def _format_date(value) -> str:
     if value is None:
         return "Бессрочно"
     
-    if isinstance(value, str):
-        try:
-            # Try to parse ISO format
-            from datetime import datetime
-            dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
-            return dt.strftime("%d.%m.%Y %H:%M")
-        except ValueError:
-            return value
-    
-    return str(value)
+    from shared import timefmt
+
+    return timefmt.fmt(value)
 
 
 def _format_bool(value) -> str:

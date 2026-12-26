@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect, useRef, memo, Fragment } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useUserLinkProps } from '@/lib/useOpenUser'
+import { translateAuditAction } from '@/lib/auditFormat'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Users,
@@ -40,6 +41,7 @@ import {
   sortableKeyboardCoordinates,
 } from '@dnd-kit/sortable'
 import { SortableSection } from '@/components/SortableSection'
+import { MiddleTruncate } from '@/components/MiddleTruncate'
 import { useOrderPreference } from '@/lib/useOrderPreference'
 import { useWidgetVisibility } from '@/lib/useWidgetVisibility'
 import { FinanceWidget, BedolagaWidget, ViolationsWidget, BackupWidget, NodeCostsWidget } from '@/components/dashboard/ExtraWidgets'
@@ -173,6 +175,19 @@ const fetchPanelRecap = async (): Promise<PanelRecap> => {
   return data
 }
 
+interface PanelConfigurationResponse {
+  available: boolean
+  configuration: Record<string, unknown>
+  warnings: { key: string; severity: string }[]
+}
+
+// Панели старее 3.2.0 такого эндпоинта не знают — бэкенд отдаёт
+// available=false, и блок предупреждений просто не появляется.
+const fetchPanelConfiguration = async (): Promise<PanelConfigurationResponse> => {
+  const { data } = await client.get('/analytics/system/panel-configuration')
+  return data
+}
+
 interface CollectorStats {
   queue: { pending_users: number; peak_queue_size: number; health: string }
   processing: {
@@ -285,9 +300,8 @@ function createFormatBytes(t: (key: string) => string) {
     const sign = bytes < 0 ? '-' : ''
     const abs = Math.abs(bytes)
     const k = 1024
-    const sizes = [t('common.bytes.b'), t('common.bytes.kb'), t('common.bytes.mb'), t('common.bytes.gb'), t('common.bytes.tb')]
-    const i = Math.floor(Math.log(abs) / Math.log(k))
-    if (i < 0 || i >= sizes.length) return `0 ${t('common.bytes.b')}`
+    const sizes = [t('common.bytes.b'), t('common.bytes.kb'), t('common.bytes.mb'), t('common.bytes.gb'), t('common.bytes.tb'), t('common.bytes.pb')]
+    const i = Math.min(Math.max(Math.floor(Math.log(abs) / Math.log(k)), 0), sizes.length - 1)
     return sign + parseFloat((abs / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
   }
 }
@@ -298,9 +312,8 @@ function createFormatBytesShort(t: (key: string) => string) {
     const sign = bytes < 0 ? '-' : ''
     const abs = Math.abs(bytes)
     const k = 1024
-    const sizes = [t('common.bytes.b'), t('common.bytes.kb_short'), t('common.bytes.mb_short'), t('common.bytes.gb_short'), t('common.bytes.tb_short')]
-    const i = Math.floor(Math.log(abs) / Math.log(k))
-    if (i < 0 || i >= sizes.length) return '0'
+    const sizes = [t('common.bytes.b'), t('common.bytes.kb_short'), t('common.bytes.mb_short'), t('common.bytes.gb_short'), t('common.bytes.tb_short'), t('common.bytes.pb_short')]
+    const i = Math.min(Math.max(Math.floor(Math.log(abs) / Math.log(k)), 0), sizes.length - 1)
     return sign + parseFloat((abs / Math.pow(k, i)).toFixed(1)) + sizes[i]
   }
 }
@@ -884,12 +897,14 @@ function SystemStatusCard({
   version,
   loading,
   panelRecap,
+  panelWarnings = [],
 }: {
   components: SystemComponent[]
   uptime: number | null
   version: string
   loading: boolean
   panelRecap?: PanelRecap
+  panelWarnings?: string[]
 }) {
   const { t } = useTranslation()
   const formatUptime = createFormatUptime(t)
@@ -981,6 +996,16 @@ function SystemStatusCard({
                 </div>
               )
             })}
+          </div>
+        )}
+        {panelWarnings.length > 0 && (
+          <div className="mt-2 pt-2 border-t border-[var(--glass-border)] space-y-1">
+            {panelWarnings.map((key) => (
+              <div key={key} className="flex items-start gap-1.5 text-[10px] text-amber-400">
+                <ShieldAlert className="w-3 h-3 mt-px shrink-0" />
+                <span>{t(`dashboard.panelConfigWarning.${key}`)}</span>
+              </div>
+            ))}
           </div>
         )}
         {panelRecap && (panelRecap.total.distinctCountries > 0 || panelRecap.initDate) && (
@@ -1229,63 +1254,6 @@ function UpdateCheckerCard() {
 
 // ── ActivityFeedCard ─────────────────────────────────────────────
 
-/** Plurals→singular map for audit entity normalization */
-const ENTITY_SINGULAR: Record<string, string> = {
-  users: 'user', nodes: 'node', hosts: 'host',
-  admins: 'admin', roles: 'role', violations: 'violation',
-}
-
-/** Verb aliases for descriptions lookup */
-const VERB_ALIASES: Record<string, string> = {
-  generate_agent_token: 'generate_token',
-  revoke_agent_token: 'revoke_token',
-}
-
-/**
- * Translate dotted audit action (e.g. "users.sync_hwid") into a human-readable string.
- * Lookup chain: audit.feed.{action} → audit.descriptions.{verb}.{singular} → audit.actions.{verb} + audit.resources.{singular} → humanized raw
- */
-function translateAuditAction(action: string, t: (key: string) => string): string {
-  // Try direct feed translation (handles any format)
-  const feedKey = `audit.feed.${action}`
-  const feedResult = t(feedKey)
-  if (feedResult !== feedKey) return feedResult
-
-  const dotIdx = action.indexOf('.')
-  if (dotIdx <= 0) {
-    const ak = `audit.actions.${action}`
-    const al = t(ak)
-    return al !== ak ? al : action.replace(/_/g, ' ')
-  }
-
-  const entity = action.slice(0, dotIdx)
-  const verb = action.slice(dotIdx + 1)
-  const singular = ENTITY_SINGULAR[entity] || entity
-
-  // Try audit.descriptions.{verb}.{singular}
-  const descKey = `audit.descriptions.${verb}.${singular}`
-  const desc = t(descKey)
-  if (desc !== descKey) return desc
-
-  // Try verb alias (generate_agent_token → generate_token)
-  const aliasVerb = VERB_ALIASES[verb]
-  if (aliasVerb) {
-    const aliasKey = `audit.descriptions.${aliasVerb}.${singular}`
-    const aliasResult = t(aliasKey)
-    if (aliasResult !== aliasKey) return aliasResult
-  }
-
-  // Compose from actions + resources
-  const actionLabel = t(`audit.actions.${verb}`)
-  const resourceLabel = t(`audit.resources.${singular}`)
-  if (actionLabel !== `audit.actions.${verb}` && resourceLabel !== `audit.resources.${singular}`) {
-    return `${actionLabel}: ${resourceLabel}`
-  }
-  if (actionLabel !== `audit.actions.${verb}`) return actionLabel
-
-  return verb.replace(/_/g, ' ')
-}
-
 /** Extract a short label from audit entry details JSON (username, name, setting key, etc.) */
 /** Extract a concise context string from audit entry details JSON. */
 function extractDetailLabel(details: string | null): string | null {
@@ -1373,7 +1341,7 @@ const ActivityFeedCard = memo(function ActivityFeedCard({
         ) : items.length > 0 ? (
           <div className="space-y-0.5 max-h-[200px] overflow-auto">
             {items.map((entry) => {
-              const label = translateAuditAction(entry.action, t)
+              const label = translateAuditAction(t, entry.action)
               const detail = extractDetailLabel(entry.details)
               return (
                 <div key={entry.id} className="flex items-center gap-2 py-1 text-xs">
@@ -1434,7 +1402,7 @@ const NodeLoadCard = memo(function NodeLoadCard({
     <Card
       className="animate-fade-in-up cursor-pointer transition-all"
       style={{ animationDelay: '0.2s', '--card-accent-rgb': '139, 92, 246' } as React.CSSProperties}
-      onClick={() => navigate('/fleet')}
+      onClick={() => navigate('/servers')}
     >
       <CardHeader className="pb-2">
         <div className="flex items-center justify-between">
@@ -1454,7 +1422,7 @@ const NodeLoadCard = memo(function NodeLoadCard({
           <div className="space-y-1.5">
             {sortedNodes.map((node) => (
               <div key={node.uuid} className="flex items-center gap-2">
-                <span className="text-xs text-white truncate w-24 shrink-0">{node.name}</span>
+                <MiddleTruncate text={node.name} className="text-xs text-white w-28 shrink-0" />
                 <div className="flex-1 h-1.5 bg-[var(--glass-bg-hover)] rounded-full overflow-hidden">
                   <div
                     className="h-full rounded-full transition-all duration-500"
@@ -1574,7 +1542,7 @@ const TrafficAnomalyCard = memo(function TrafficAnomalyCard({
           <div className="space-y-1.5">
             {anomalies.map((a) => (
               <div key={a.nodeUuid} className="flex items-center gap-2 text-xs">
-                <span className="text-white truncate w-24 shrink-0">{a.nodeName}</span>
+                <MiddleTruncate text={a.nodeName} className="text-white w-24 shrink-0" />
                 {a.direction === 'up' ? (
                   <ArrowUpRight className="w-3.5 h-3.5 text-red-400 shrink-0" />
                 ) : (
@@ -1905,6 +1873,14 @@ export default function Dashboard() {
     enabled: canViewAnalytics,
   })
 
+  const { data: panelConfiguration } = useQuery({
+    queryKey: ['panelConfiguration'],
+    queryFn: fetchPanelConfiguration,
+    staleTime: 300_000,
+    refetchInterval: 600_000,
+    enabled: canViewAnalytics,
+  })
+
   const { data: panelRecap } = useQuery({
     queryKey: ['panelRecap'],
     queryFn: fetchPanelRecap,
@@ -2140,7 +2116,7 @@ export default function Dashboard() {
             icon={Server}
             color="violet"
             subtitle={overview ? t('dashboard.nodesSubtitle', { offline: overview.offline_nodes, disabled: overview.disabled_nodes, online: overview.users_online || 0 }) : undefined}
-            onClick={() => navigate('/nodes')}
+            onClick={() => navigate('/servers?tab=nodes')}
             loading={overviewLoading && canViewAnalytics}
             index={2}
           />
@@ -2177,7 +2153,7 @@ export default function Dashboard() {
             subtitle={backupStatus?.last_backup
               ? `${backupStatus.last_backup.backup_type} · ${formatBytes(backupStatus.last_backup.size_bytes)}`
               : t('dashboard.noBackup')}
-            onClick={() => navigate('/backup')}
+            onClick={() => navigate('/backups')}
             index={5}
           />
         )}
@@ -2393,6 +2369,7 @@ export default function Dashboard() {
             version={systemComponents?.version || ''}
             loading={componentsLoading}
             panelRecap={panelRecap}
+            panelWarnings={panelConfiguration?.warnings?.map((w) => w.key) || []}
           />
         )}
 
@@ -2407,7 +2384,7 @@ export default function Dashboard() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {[
                   { icon: Users, label: t('dashboard.users'), href: '/users', perm: 'users' },
-                  { icon: Server, label: t('dashboard.nodes'), href: '/nodes', perm: 'nodes' },
+                  { icon: Server, label: t('dashboard.nodes'), href: '/servers?tab=nodes', perm: 'nodes' },
                   { icon: ShieldAlert, label: t('dashboard.violationsLabel'), href: '/violations', perm: 'violations' },
                   { icon: Settings, label: t('dashboard.settings'), href: '/settings', perm: 'settings' },
                 ]
